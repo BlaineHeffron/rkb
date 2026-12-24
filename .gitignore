@@ -1,0 +1,13 @@
+/target/
+/data/
+/private/
+*.sqlite*
+*.db*
+*.pdf
+*.jsonl
+*.bak
+__pycache__/
+*.pyc
+.env*
+secrets/
+auth.json
