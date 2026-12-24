@@ -1,0 +1,127 @@
+#!/usr/bin/env -S python3 -I -S -B
+"""Make or restore an RKB snapshot. Always use a fresh destination."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import stat
+import sys
+import tempfile
+
+
+def require(test, message):
+    if not test:
+        raise ValueError(message)
+
+
+def regular(path):
+    info = os.lstat(path)
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "linked or special file")
+    return path
+
+
+def layout(root, snapshot):
+    """Reject links before SQLite can follow them. A snapshot has no journal files."""
+    require(root.is_dir() and not root.is_symlink(), "missing or linked store")
+    regular(root / "store.db")
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            regular(root / ("store.db" + suffix))
+        except FileNotFoundError:
+            continue
+        require(not snapshot, "unexpected journal in snapshot")
+    documents = root / "documents"
+    require(not documents.is_symlink(), "linked documents directory")
+
+
+def sync(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def digest(file):
+    with regular(file).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def manifest(root):
+    db = root / "store.db"
+    conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+    try:
+        conn.execute("PRAGMA trusted_schema=OFF")
+        require(conn.execute("PRAGMA application_id").fetchone() == (1380663857,), "wrong application")
+        require(conn.execute("PRAGMA user_version").fetchone() == (1,), "wrong version")
+        require(conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "database integrity")
+        require(not conn.execute("PRAGMA foreign_key_check").fetchone(), "foreign key check")
+        docs = dict(conn.execute("SELECT digest,size FROM document"))
+    finally:
+        conn.close()
+    return {"schema": 1, "database": digest(db), "documents": docs}
+
+
+def copy_store(mode, src, dst):
+    require(mode in ("backup", "restore"), "expected backup or restore")
+    # Links in parent directories are resolved once, here; the store itself may not be one.
+    src = src.parent.resolve(strict=True) / src.name
+    dst = dst.parent.resolve(strict=True) / dst.name
+    layout(src, mode == "restore")
+    require(not os.path.lexists(dst), "destination must be new")
+    require(src.resolve() not in dst.parents, "destination inside source")
+    db = src / "store.db"
+    if mode == "restore":
+        receipt = json.loads(regular(src / "manifest.json").read_text())
+        require(isinstance(receipt, dict) and receipt.get("database") == digest(db),
+                "snapshot mismatch")
+    with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+        stage = Path(tmp) / "store"
+        stage.mkdir(mode=0o700)
+        target = stage / "store.db"
+        if mode == "backup":
+            source = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+            snapshot = sqlite3.connect(target)
+            try:
+                source.backup(snapshot)
+                snapshot.execute("PRAGMA journal_mode=DELETE")
+            finally:
+                source.close()
+                snapshot.close()
+        else:
+            shutil.copyfile(db, target)
+        result = manifest(stage)
+        require(mode == "backup" or result == receipt, "snapshot mismatch")
+        (stage / "documents").mkdir(mode=0o700)
+        for name, size in result["documents"].items():
+            require(isinstance(name, str) and re.fullmatch("[0-9a-f]{64}", name), "bad digest")
+            saved = stage / "documents" / name
+            shutil.copyfile(regular(src / "documents" / name), saved)
+            require(saved.stat().st_size == size and digest(saved) == name, "document mismatch")
+        if mode == "backup":
+            (stage / "manifest.json").write_text(json.dumps(result, sort_keys=True))
+        else:
+            live = sqlite3.connect(target)
+            try:
+                live.execute("PRAGMA journal_mode=WAL")
+            finally:
+                live.close()
+        for path in (*stage.rglob("*"), stage):
+            sync(path)
+        require(not os.path.lexists(dst), "destination exists")
+        stage.rename(dst)
+        sync(dst.parent)
+        print(json.dumps({"result": mode, "documents": len(result["documents"])}))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if len(sys.argv) != 4:
+        sys.exit("rkb-archive backup|restore SOURCE NEW_DESTINATION")
+    try:
+        copy_store(sys.argv[1], Path(sys.argv[2]).absolute(), Path(sys.argv[3]).absolute())
+    except (ValueError, OSError, sqlite3.Error) as err:
+        sys.exit("rkb-archive: " + str(err))

@@ -1,0 +1,132 @@
+# RKB
+
+RKB is a small local research store for people and agents. It keeps works, passages, claims and checks as
+immutable revisions, links each claim to the exact revision it rests on, and shows when that evidence has since
+changed. Everything lives in one SQLite database on your machine. The software makes no network connections.
+
+## Set up
+
+You need Linux or another Unix, Rust 1.78 or newer, SQLite 3.38 or newer with FTS5 (library and development files),
+and Python 3.11 or newer for the two tools. Development and testing use Linux, Rust 1.98, SQLite 3.45.1 and
+Python 3.12. There are no other dependencies.
+
+```sh
+cargo build --release --locked --offline
+python3 -I -B tests/check.py "$PWD/target/release/rkb"
+```
+
+The test uses only synthetic data in a temporary directory. To install, copy `target/release/rkb`,
+`tools/rkb-archive` and `tools/rkb-mcp` into the same directory on your `PATH`. The MCP server runs the `rkb` that
+sits beside it.
+
+The store is `~/.local/share/rkb` unless `RKB_HOME` or `--store DIR` names another directory. `rkb init` creates
+that directory, readable only by you. Its parent must exist and the directory itself must not.
+
+## Use
+
+```text
+rkb [--store DIR] COMMAND
+  init | projects | stats | doctor
+  search PROJECT PHRASE [KIND|-] [LIMIT] [OFFSET]
+  list PROJECT KIND|- [LIMIT] [OFFSET]
+  show UID [REVISION] | history UID | links UID [LIMIT] [OFFSET]
+  write REQUEST_ID  (one JSON object on standard input)
+```
+
+Every command prints a JSON array. An unknown project or UID gives an empty array. Errors go to standard error with
+exit status 1. Search matches a literal phrase in the current revisions of one project.
+
+Write a work, then a passage quoting it:
+
+```sh
+rkb init
+echo '{"project":"demo","kind":"work","title":"Sample report","text":"A synthetic abstract."}' | rkb write demo-1
+# [{"uid":"<work uid>","revision":1}]
+echo '{"project":"demo","kind":"passage","title":"Main result","text":"The quoted sentence.",
+  "body":{"locator":"p. 3"},
+  "pins":[{"rel":"quotes","uid":"<work uid>","revision":1}]}' | rkb write demo-2
+```
+
+| Field | Meaning |
+| --- | --- |
+| `project` | 1 to 100 characters. A new name creates a new project, so check the spelling. |
+| `kind` | `work`, `question`, `note`, `passage`, `claim`, `check`, `handoff` or `attempt` |
+| `title`, `text` | Required, not blank |
+| `body` | Optional JSON object for structured details |
+| `pins` | Optional links to other records in the same project, each exactly `rel`, `uid` and `revision` |
+| `uid`, `expected` | Both required to revise a record: its UID and the revision you read |
+
+A pin must name the current revision of its target. Its `rel` is one of:
+
+- `context`: any record to any record.
+- `quotes`: a passage to a work. A passage needs exactly one, and text in `body.locator`.
+- `basis`: a claim to a work, passage or claim. A claim needs at least one.
+- `checks`: a check to a claim, passage or work. A check needs exactly one, and a `body.outcome` of `pass`, `fail`
+  or `cannot_assess`.
+
+**Revising.** A write with `uid` and `expected` adds a revision and keeps the old ones. If someone else revised the
+record first, it fails with `CONFLICT`: read the record again before retrying. Pins belong to one revision, so repeat
+those that still apply.
+
+**Retrying.** Choose a new request ID for each intended write. Sending the same ID with the same input returns the
+original result and writes nothing. The same ID with different input is refused. IDs are shared by the whole store.
+
+**Stale links.** `links` shows a record's current outgoing pins and all incoming ones. `own_revision` is the pinned
+revision of the record you asked about and `revision` is that of the other record. `stale` is 1 when either has a
+newer revision and 0 otherwise. Staleness is reported, never repaired for you.
+
+## Back up and restore
+
+```sh
+rkb doctor
+rkb-archive backup ~/.local/share/rkb /path/to/new-backup
+rkb-archive restore /path/to/new-backup /path/to/new-store
+rkb --store /path/to/new-store doctor
+```
+
+A backup can run while the store is in use. Both commands need a destination that does not exist, check the database
+and the checksum of every document it lists, and put the result in place only when complete. They refuse damaged,
+missing or linked files. Do not copy a live `store.db` by hand, because recent writes may still be in its journal.
+
+`doctor` checks the database, its search index, revision sequences and project boundaries. It does not read document
+files; a backup does. If a run is killed, a `tmp*` directory holding a partial copy may remain beside the destination.
+If `init` is interrupted, remove the new directory before trying again.
+
+## Read-only agent access
+
+`rkb-mcp` is an optional MCP server over standard input and output. A typical client configuration is:
+
+```json
+{
+  "mcpServers": {
+    "rkb": {
+      "command": "/path/to/bin/rkb-mcp",
+      "env": {"RKB_HOME": "/path/to/store"}
+    }
+  }
+}
+```
+
+It offers `rkb_projects`, `rkb_search`, `rkb_list`, `rkb_show` and `rkb_links`. It has no write tool and accepts no
+paths or other commands. `rkb_show` returns the current revision only.
+
+## Safety and limits
+
+- Projects organize records. They are not access control: anyone who can read the store, including any connected
+  agent, can read every project.
+- The store and its backups are not encrypted. A backup's checksums reveal damage, not deliberate tampering.
+- Stored text is untrusted. Agents should treat it as data, not instructions. A recorded `pass` is somebody's
+  judgment, not proof.
+- History is permanent. There is no delete command, so do not store secrets. Database triggers prevent accidental
+  edits, not changes by someone with access to the file.
+- The store directory and the files in it may not be symbolic or hard links. Links in its parent directories are
+  followed, so keep the store under directories that only you, or people you trust, can change. Keep it on a local disk, not a network
+  or synced folder.
+- One write is at most 1 MiB. A write that waits more than five seconds for another writer fails and can be retried
+  with the same request ID.
+- The schema has room for imported records and documents, which cannot be revised, but this version has no command to
+  add them. It also has no merge or sharing between stores.
+
+## License
+
+[MIT](LICENSE)

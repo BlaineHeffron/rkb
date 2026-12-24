@@ -1,0 +1,9 @@
+[package]
+name = "rkb"
+version = "0.1.0"
+edition = "2021"
+description = "Local research records and evidence graphs for people and agents"
+license = "MIT"
+publish = false
+
+[dependencies]
