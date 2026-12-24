@@ -34,8 +34,9 @@ rkb [--store DIR] [--project SLUG] COMMAND
 --project limits any command except init, doctor and write to one existing project
 ```
 
-Every command prints a JSON array. An unknown project or UID gives an empty array. Errors go to standard error with
-exit status 1. Search matches a literal phrase in the current revisions of one project.
+Every command prints a JSON array. An unknown UID or `PROJECT` argument gives an empty array, but an unknown
+`--project SLUG` is an error. Errors go to standard error with exit status 1. Search matches a literal phrase in the
+current revisions of one project.
 
 Write a work, then a passage quoting it:
 
@@ -119,15 +120,21 @@ answering anything, if the arguments or `RKB_HOME` are wrong, the project or sto
 cannot enforce the limit.
 
 A launcher that relies on the limit must check for it, because a version without this feature ignores the arguments
-and serves everything. Send `initialize` first and continue only if the result contains exactly this, with your slug:
+and serves everything. Send `initialize` first. Continue only if `capabilities` in the result has this
+`rkb/project-scope` value, exactly and with your slug, alongside `tools`:
 
 ```json
-{"capabilities": {"experimental": {"rkb/project-scope": {"version": 1, "project": "SLUG"}}}}
+{"tools": {}, "experimental": {"rkb/project-scope": {"version": 1, "project": "SLUG"}}}
 ```
 
 The limit covers records and links, not what people wrote: text or `body` that mentions another project is returned as
 it is, and no reference inside it is followed. The launcher must also keep the client away from the store files and the
 `rkb` command, which are not limited.
+
+The server needs only `PATH`, to find `python3`, and `RKB_HOME`. It never writes records, but SQLite needs to create
+`store.db-wal` and `store.db-shm` in the store directory when they are absent. Without write permission there, reads
+work only while both files exist. Otherwise a limited server exits at startup, and an unlimited one reports that the
+query failed.
 
 ## Safety and limits
 
@@ -139,8 +146,8 @@ it is, and no reference inside it is followed. The launcher must also keep the c
 - History is permanent. There is no delete command, so do not store secrets. Database triggers prevent accidental
   edits, not changes by someone with access to the file.
 - The store directory and the files in it may not be symbolic or hard links. Links in its parent directories are
-  followed, so keep the store under directories that only you, or people you trust, can change. Keep it on a local disk, not a network
-  or synced folder.
+  followed, so keep the store under directories that only you, or people you trust, can change. Use a local disk, not a
+  network or synced folder.
 - One write is at most 1 MiB. A write that waits more than five seconds for another writer fails and can be retried
   with the same request ID.
 - The schema has room for imported records and documents, which cannot be revised, but this version has no command to

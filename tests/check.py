@@ -240,14 +240,20 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "experimental" not in results[0]["result"]["capabilities"]
 
     # A scoped server answers for one project, whatever the client asks.
-    def serve(*args, calls=(), folder=tmp, home=store):
-        wire = [dict(jsonrpc="2.0", id=0, method="initialize", params={"project": "separate"})]
-        wire += [dict(jsonrpc="2.0", id=i, method="tools/call", params=dict(name="rkb_" + n, arguments=a))
-                 for i, (n, a) in enumerate(calls, 1)]
-        p = subprocess.run([sys.executable, "-I", "-S", str(Path(folder) / "rkb-mcp"), *args],
-                           env=dict(env, RKB_HOME=str(home), RKB_PROJECT="separate"), capture_output=True,
-                           input="\n".join(map(json.dumps, wire)) + "\n", text=True)
+    def exchange(environ, args, messages, folder=tmp):
+        wire = [dict(jsonrpc="2.0", id=i, method=m, params=p) for i, (m, p) in enumerate(messages)]
+        p = subprocess.run([sys.executable, "-I", "-S", "-B", str(Path(folder) / "rkb-mcp"), *args], env=environ,
+                           cwd="/", capture_output=True, input="\n".join(map(json.dumps, wire)) + "\n", text=True)
+        assert p.stderr in ("", "rkb-mcp: project scope unavailable\n",
+                            "rkb-mcp: expected no arguments or --project SLUG\n"), p.stderr
         return p.returncode, [json.loads(s) for s in p.stdout.splitlines()]
+
+    def tool(name, **arguments):
+        return "tools/call", dict(name=name, arguments=arguments)
+
+    def serve(*args, calls=(), folder=tmp, home=store):
+        messages = [("initialize", {"project": "separate"}), *(tool("rkb_" + n, **a) for n, a in calls)]
+        return exchange(dict(env, RKB_HOME=str(home), RKB_PROJECT="separate"), args, messages, folder)
 
     def answers(slug, *calls):
         code, replies = serve("--project", slug, calls=calls)
@@ -281,6 +287,54 @@ with tempfile.TemporaryDirectory() as tmp:
                        ("list", dict(project="separate")), ("projects", dict(project="separate")),
                        ("show", dict(uid=leaf["uid"], project="separate")), ("stats", {}))
     assert all(r == refusals[0] and r["code"] == -32602 for r in refusals)
+
+    # Five read-only tools and nothing else, in an environment with only what a launcher must supply.
+    clean = {"PATH": os.defpath, "HOME": str(Path(tmp) / "absent"), "RKB_HOME": str(store)}
+    scoped = ("--project", "demo")
+    accent = call("write", "accent", data=dict(note, text="caf\u00e9 \u6e2c\u5b9a"))[0]
+    state = dump()
+    code, replies = exchange(clean, scoped, [
+        ("tools/list", {}), tool("rkb_projects"), tool("rkb_list", project="demo"),
+        tool("rkb_search", project="demo", phrase="caf\u00e9 \u6e2c\u5b9a"),
+        tool("rkb_show", uid=accent["uid"]), tool("rkb_links", uid=accent["uid"])])
+    listing = replies[0]["result"]["tools"]
+    assert [t["name"] for t in listing] == ["rkb_projects", "rkb_search", "rkb_list", "rkb_show", "rkb_links"]
+    assert all(t["annotations"]["readOnlyHint"] is True for t in listing)
+    assert code == 0 and not any(r["result"].get("isError") for r in replies)
+    assert [r["uid"] for r in json.loads(replies[3]["result"]["content"][0]["text"])] == [accent["uid"]]
+    wrong = [tool(n) for n in ("rkb_write", "write", "rkb_init", "rkb_doctor", "rkb_stats", "rkb_history",
+                               "rkb_--store", "rkb_", "RKB_SHOW", "rkb_show ", "rkb_write x", "rkb")]
+    wrong += [tool("rkb_show", uid=accent["uid"], revision=1), tool("rkb_list", project="demo", request="x"),
+              ("tools/call", {"name": ["rkb_write"]}), ("tools/call", {}), ("rkb/write", {})]
+    for args in (scoped, ()):
+        code, replies = exchange(clean, args, wrong)
+        assert code == 0 and len(replies) == len(wrong) and all("error" in r for r in replies)
+    assert dump() == state
+
+    # Without write permission, reading works only while SQLite's shared files already exist.
+    if os.geteuid() != 0:
+        sealed = Path(tmp) / "sealed"
+        shutil.copytree(store, sealed)
+        for shared in (False, True):
+            conn = sqlite3.connect(sealed / "store.db")
+            conn.execute("pragma wal_checkpoint(truncate)").fetchall()
+            conn.close()
+            if shared:
+                subprocess.run([exe, "--store", str(sealed), "stats"], check=True, capture_output=True)
+            assert (sealed / "store.db-shm").exists() == (sealed / "store.db-wal").exists() == shared
+            files = {p.name: p.stat().st_mode for p in sealed.iterdir()}
+            sealed.chmod(0o500)
+            asked = [("show", dict(uid=accent["uid"]))]
+            code, replies = serve(*scoped, calls=asked, home=sealed)
+            whole = serve(calls=asked, home=sealed)[1][1]["result"]
+            assert files == {p.name: p.stat().st_mode for p in sealed.iterdir()}
+            assert sealed.stat().st_mode & 0o777 == 0o500
+            sealed.chmod(0o700)
+            if shared:
+                assert code == 0 and accent["uid"] in replies[1]["result"]["content"][0]["text"]
+            else:
+                assert (code, replies) == (1, [])
+                assert whole == {"isError": True, "content": [{"type": "text", "text": "Local query failed."}]}
 
     # Even a damaged store with a cross-project link does not show the far side.
     crossing = Path(tmp) / "crossing"
