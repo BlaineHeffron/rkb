@@ -7,12 +7,13 @@ use std::{
     path::PathBuf,
 };
 
-const HELP: &str = "rkb [--store DIR] COMMAND
+const HELP: &str = "rkb [--store DIR] [--project SLUG] COMMAND
   init | projects | stats | doctor
   search PROJECT PHRASE [KIND|-] [LIMIT] [OFFSET]
   list PROJECT KIND|- [LIMIT] [OFFSET]
   show UID [REVISION] | history UID | links UID [LIMIT] [OFFSET]
-  write REQUEST_ID  (one JSON object on standard input)";
+  write REQUEST_ID  (one JSON object on standard input)
+--project limits any command except init, doctor and write to one existing project";
 fn num(args: &[String], i: usize, default: usize, max: usize) -> Result<usize> {
     let v = if let Some(x) = args.get(i) {
         x.parse().map_err(|_| "invalid integer")?
@@ -156,12 +157,23 @@ fn run() -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
-    let dir = if args[0] == "--store" {
-        if args.len() < 3 {
+    let (mut store, mut scope) = (None, None);
+    while let Some(option) = match args[0].as_str() {
+        "--store" => Some(&mut store),
+        "--project" => Some(&mut scope),
+        _ => None,
+    } {
+        if args.len() < 3 || option.is_some() {
             return Err(HELP.into());
         }
         args.remove(0);
-        PathBuf::from(args.remove(0))
+        *option = Some(args.remove(0));
+    }
+    if scope.is_some() && ["init", "doctor", "write"].contains(&args[0].as_str()) {
+        return Err("command not available with --project".into());
+    }
+    let dir = if let Some(p) = store {
+        PathBuf::from(p)
     } else if let Some(p) = env::var_os("RKB_HOME") {
         PathBuf::from(p)
     } else {
@@ -194,10 +206,23 @@ fn run() -> Result<()> {
         }
     }
     let db = Db::open(&file, a[0] == "write", init)?;
+    // Filters rows to the scoped project, if any, before paging.
+    let only = |column: &str| match &scope {
+        Some(p) => format!("{column}={}", q(p)),
+        None => "1".into(),
+    };
+    if db.one(&format!(
+        "SELECT {} OR EXISTS (SELECT 1 FROM project WHERE {})",
+        scope.is_none(),
+        only("slug")
+    ))? != "1"
+    {
+        return Err("unknown project".into());
+    }
     let rows=match (a[0].as_str(),a.len()){
         ("init",1)=>vec!["{\"schema\":1}".into()],
-        ("projects",1)=>db.query("SELECT json_object('project',slug,'title',title) FROM project ORDER BY slug")?,
-        ("stats",1)=>db.query("SELECT json_object('project',project,'origin',origin,'kind',kind,'count',count(*)) FROM record GROUP BY project,origin,kind ORDER BY 1")?,
+        ("projects",1)=>db.query(&format!("SELECT json_object('project',slug,'title',title) FROM project WHERE {} ORDER BY slug",only("slug")))?,
+        ("stats",1)=>db.query(&format!("SELECT json_object('project',project,'origin',origin,'kind',kind,'count',count(*)) FROM record WHERE {} GROUP BY project,origin,kind ORDER BY 1",only("project")))?,
         ("doctor",1)=>{
             // One transaction, so every check sees the same snapshot.
             db.query("BEGIN")?;
@@ -216,7 +241,7 @@ fn run() -> Result<()> {
             if a[0]=="show"{filter=if a.len()==2{"AND n=head".into()}else{format!("AND n={}",num(a,2,1,i32::MAX as usize)?)};}
             db.query(&format!("SELECT json_object('project',project,'uid',uid,'revision',n,'kind',kind,'origin',origin,
             'title',title,'text',text,'body',json(body),'created',created,'document',digest) FROM record JOIN revision USING(id)
-            LEFT JOIN attachment USING(id) WHERE uid={} {filter} ORDER BY n DESC",q(&a[1])))?
+            LEFT JOIN attachment USING(id) WHERE uid={} AND {} {filter} ORDER BY n DESC",q(&a[1]),only("project")))?
         }
         ("links",2..=4)=>{
             let uid=q(&a[1]);
@@ -226,7 +251,7 @@ fn run() -> Result<()> {
             FROM record r JOIN edge ON (src=r.id OR dst=r.id) JOIN record s ON s.id=src JOIN record d ON d.id=dst
             JOIN record other ON other.id=CASE WHEN src=r.id THEN dst ELSE src END
             JOIN revision v ON v.id=other.id AND v.n=CASE WHEN src=r.id THEN dn ELSE sn END
-            WHERE r.uid={uid} AND s.project=d.project AND (src!=r.id OR sn=r.head) ORDER BY rel,other.uid,sn,dn,detail {}",page(a,2)?))?
+            WHERE r.uid={uid} AND {} AND s.project=d.project AND (src!=r.id OR sn=r.head) ORDER BY rel,other.uid,sn,dn,detail {}",only("r.project"),page(a,2)?))?
         }
         ("list",3..=5)|("search",3..=6)=>{
             let search=a[0]=="search";
@@ -235,11 +260,13 @@ fn run() -> Result<()> {
             let (join,clause,order,snip)=if search{
                 if a[2].trim().is_empty(){return Err("empty phrase".into());}
                 let phrase=format!("\"{}\"",a[2].replace('"',"\"\""));
-                ("JOIN search ON search.rowid=c.id",format!("AND search MATCH {}",q(&phrase)),"rank,c.uid","snippet(search,-1,'[',']','…',26)")
+                ("JOIN search ON search.rowid=c.id AND search.title=c.title AND search.text=c.text",format!("AND search MATCH {}",q(&phrase)),
+                // Rank weighs words by every project's text, so a scoped search does not use it.
+                if scope.is_some(){"c.title,c.uid"}else{"rank,c.uid"},"snippet(search,-1,'[',']','…',26)")
             }else{("",String::new(),"c.title,c.uid","substr(c.text,1,180)")};
             db.query(&format!("SELECT json_object('uid',c.uid,'revision',c.head,'kind',c.kind,'origin',c.origin,
-             'title',c.title,'snippet',{snip}) FROM current c {join} WHERE c.project={} {filter} {clause}
-             ORDER BY {order} {}",q(&a[1]),page(a,if search{4}else{3})?))?
+             'title',c.title,'snippet',{snip}) FROM current c {join} WHERE c.project={} AND {} {filter} {clause}
+             ORDER BY {order} {}",q(&a[1]),only("c.project"),page(a,if search{4}else{3})?))?
         }
         ("write",2)=>write(&db,&a[1])?,
         _=>return Err(HELP.into())

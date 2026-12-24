@@ -166,11 +166,11 @@ with tempfile.TemporaryDirectory() as tmp:
         conn.close()
         code = subprocess.run([exe, "--store", str(copy), "doctor"], capture_output=True).returncode
         seen = subprocess.run([exe, "--store", str(copy), "links", old["uid"]], capture_output=True, text=True)
-        assert elsewhere["uid"] not in seen.stdout
+        assert seen.returncode == 0 and elsewhere["uid"] not in seen.stdout
         shutil.rmtree(copy)
         return code
 
-    crossed = "insert into edge(src,sn,rel,dst,dn) select a.id,1,'context',b.id,1 from record a,record b where a.id=1 and b.project='separate'"
+    crossed = "insert into edge(src,sn,rel,dst,dn) select a.id,a.head,'context',b.id,1 from record a,record b where a.id=1 and b.project='separate'"
     assert damaged() == 0
     for sql in (crossed, "update record set head=1 where head=2", "delete from revision where n=1 and id=1",
                 "update record set project='separate' where id=1", "delete from search where rowid=1",
@@ -186,7 +186,7 @@ with tempfile.TemporaryDirectory() as tmp:
     link.symlink_to(store)
     odd = Path(tmp) / "odd"
     odd.mkdir()
-    for path in (link, f"{link}/", f"file:{store}/store.db?immutable=1&x=", "", Path(tmp) / "none", odd):
+    for path in (link, f"{link}/", f"{link}/.", f"file:{store}/store.db?immutable=1&x=", "", Path(tmp) / "none", odd):
         assert refuses(path), path
     (odd / "store.db").symlink_to(store / "store.db")
     assert refuses(odd)
@@ -197,6 +197,14 @@ with tempfile.TemporaryDirectory() as tmp:
     (odd / "store.db").unlink()
     os.mkfifo(odd / "store.db")
     assert refuses(odd)
+    (odd / "store.db").unlink()
+    shutil.copyfile(store / "store.db", odd / "store.db")
+    assert not refuses(odd)
+    for suffix in ("-wal", "-shm", "-journal"):
+        Path(f"{odd}/store.db{suffix}").unlink(missing_ok=True)
+        Path(f"{odd}/store.db{suffix}").symlink_to("elsewhere")
+        assert refuses(odd), suffix
+        Path(f"{odd}/store.db{suffix}").unlink()
     print("PASS refused input, escapes, imports, crash and lock recovery, doctor and store paths")
     print("PASS revisions, retries, FTS, graph pins, rollback, project boundaries, stale links and concurrent writers")
 
@@ -229,6 +237,98 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(results[1]["result"]["tools"])==5
     assert old["uid"] in results[2]["result"]["content"][0]["text"]
     assert all("error" in x for x in results[3:])
+    assert "experimental" not in results[0]["result"]["capabilities"]
+
+    # A scoped server answers for one project, whatever the client asks.
+    def serve(*args, calls=(), folder=tmp, home=store):
+        wire = [dict(jsonrpc="2.0", id=0, method="initialize", params={"project": "separate"})]
+        wire += [dict(jsonrpc="2.0", id=i, method="tools/call", params=dict(name="rkb_" + n, arguments=a))
+                 for i, (n, a) in enumerate(calls, 1)]
+        p = subprocess.run([sys.executable, "-I", "-S", str(Path(folder) / "rkb-mcp"), *args],
+                           env=dict(env, RKB_HOME=str(home), RKB_PROJECT="separate"), capture_output=True,
+                           input="\n".join(map(json.dumps, wire)) + "\n", text=True)
+        return p.returncode, [json.loads(s) for s in p.stdout.splitlines()]
+
+    def answers(slug, *calls):
+        code, replies = serve("--project", slug, calls=calls)
+        assert code == 0 and replies[0]["result"]["capabilities"] == {
+            "tools": {}, "experimental": {"rkb/project-scope": {"version": 1, "project": slug}}}
+        return [json.loads(r["result"]["content"][0]["text"]) if "result" in r else r["error"]
+                for r in replies[1:]]
+
+    twin = dict(note, title="Twin", text="identical sentence")
+    mine = [call("write", f"mine-{i}", data=dict(twin, title=f"Twin {i}"))[0] for i in range(3)]
+    asked = [("search", dict(project="demo", phrase="identical sentence", limit=1, offset=i)) for i in range(4)]
+    alone = answers("demo", *asked)
+    assert [r["uid"] for page in alone for r in page] == [x["uid"] for x in mine] and alone[3] == []
+    theirs = [call("write", f"theirs-{i}", data=dict(twin, project="separate", title=f"Twin {i}"))[0]
+              for i in range(5)]
+    leaf = call("write", "leaf", data=dict(twin, project="separate", title="Foreign leaf",
+                                           pins=[dict(theirs[0], rel="context")]))[0]
+    foreign = [x["uid"] for x in (*theirs, leaf, elsewhere)]
+    assert answers("demo", *asked) == alone
+    (projects, listed, nothing, *hidden) = answers(
+        "demo", ("projects", {}), ("list", dict(project="demo", limit=50)),
+        ("list", dict(project="demo", limit=50, offset=50)),
+        *((tool, dict(uid=u)) for tool in ("show", "links") for u in (*foreign, "0" * 32)))
+    assert [p["project"] for p in projects] == ["demo"] and nothing == []
+    assert {r["uid"] for r in listed}.isdisjoint(foreign) and {x["uid"] for x in mine} < {r["uid"] for r in listed}
+    assert len(hidden) == 16 and all(x == [] for x in hidden)
+    assert answers("demo", ("show", dict(uid=mine[0]["uid"])))[0][0]["title"] == "Twin 0"
+    assert answers("demo", ("links", dict(uid=quote["uid"]))) == [call("links", quote["uid"])]
+    assert answers("separate", ("links", dict(uid=leaf["uid"])))[0][0]["uid"] == theirs[0]["uid"]
+    refusals = answers("demo", *(("search", dict(project=p, phrase="identical")) for p in ("separate", "none", "Demo")),
+                       ("list", dict(project="separate")), ("projects", dict(project="separate")),
+                       ("show", dict(uid=leaf["uid"], project="separate")), ("stats", {}))
+    assert all(r == refusals[0] and r["code"] == -32602 for r in refusals)
+
+    # Even a damaged store with a cross-project link does not show the far side.
+    crossing = Path(tmp) / "crossing"
+    shutil.copytree(store, crossing)
+    db = sqlite3.connect(crossing / "store.db")
+    db.execute("drop trigger same_project")
+    for ends in ((mine[0], leaf), (leaf, mine[0])):
+        db.execute("insert into edge(src,sn,rel,dst,dn) select a.id,1,'context',b.id,1 from record a,record b"
+                   " where a.uid=? and b.uid=?", [x["uid"] for x in ends])
+    db.commit()
+    db.close()
+    code, replies = serve("--project", "demo", calls=[("links", dict(uid=mine[0]["uid"]))], home=crossing)
+    assert code == 0 and json.loads(replies[1]["result"]["content"][0]["text"]) == []
+
+    # A search row that no longer matches its record is not shown, nor is its text.
+    db = sqlite3.connect(crossing / "store.db")
+    db.execute("update search set text='foreign words' where rowid=1")
+    db.commit()
+    db.close()
+    code, replies = serve("--project", "demo", home=crossing,
+                          calls=[("search", dict(project="demo", phrase="foreign words"))])
+    assert code == 0 and json.loads(replies[1]["result"]["content"][0]["text"]) == []
+
+    # The CLI enforces the same scope by itself.
+    assert call("--project", "demo", "history", leaf["uid"]) == []
+    assert call("--project", "demo", "list", "separate", "-") == []
+    assert {x["project"] for x in call("--project", "demo", "stats")} == {"demo"}
+    for args in (["none", "projects"], ["", "projects"], ["demo", "doctor"], ["demo", "write", "x"],
+                 ["demo", "--project", "separate", "projects"], ["demo"]):
+        call("--project", *args, data=note, ok=False)
+
+    # Anything but a proven scope stops the server before it answers.
+    for args in (["--project"], ["--project", "none"], ["--project", ""], ["--project", "demo "], ["--project=demo"],
+                 ["demo"], ["--other", "demo"], ["--project", "demo", "x"], ["--project", "' OR 1=1 --"]):
+        code, replies = serve(*args)
+        assert code == 1 and replies == [], args
+    for home in (Path(tmp) / "none", "", os.path.relpath(store)):
+        assert serve("--project", "demo", home=home) == (1, [])
+    stub = Path(tmp) / "stub"
+    stub.mkdir()
+    shutil.copyfile(scripts / "rkb-mcp", stub / "rkb-mcp")
+    assert serve("--project", "demo", folder=stub) == (1, [])
+    for script in ("exit 1", "echo '[]'", "echo text", "echo '[1]'",
+                   """echo '[{"project":"demo"},{"project":"separate"}]'"""):
+        (stub / "rkb").write_text("#!/bin/sh\n" + script + "\n")
+        (stub / "rkb").chmod(0o700)
+        assert serve("--project", "demo", folder=stub) == (1, []), script
+    print("PASS project scope: handshake, paging, foreign records, refusals and fail-closed start")
     print("PASS MCP handshake, discovery, read and refusal of write, path and invalid limit")
 
     def archive(mode, source, target, ok=True):

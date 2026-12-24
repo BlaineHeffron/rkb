@@ -6,9 +6,9 @@ changed. Everything lives in one SQLite database on your machine. The software m
 
 ## Set up
 
-You need Linux or another Unix, Rust 1.78 or newer, SQLite 3.38 or newer with FTS5 (library and development files),
-and Python 3.11 or newer for the two tools. Development and testing use Linux, Rust 1.98, SQLite 3.45.1 and
-Python 3.12. There are no other dependencies.
+You need Linux or another Unix, Rust, Python 3.11 or newer for the two tools, and SQLite with FTS5 (library and
+development files). Use SQLite 3.45.1 or newer for both Rust and Python; older versions are untested and may check less.
+Testing uses Linux, Rust 1.98 and Python 3.12. There are no other dependencies.
 
 ```sh
 cargo build --release --locked --offline
@@ -25,12 +25,13 @@ that directory, readable only by you. Its parent must exist and the directory it
 ## Use
 
 ```text
-rkb [--store DIR] COMMAND
+rkb [--store DIR] [--project SLUG] COMMAND
   init | projects | stats | doctor
   search PROJECT PHRASE [KIND|-] [LIMIT] [OFFSET]
   list PROJECT KIND|- [LIMIT] [OFFSET]
   show UID [REVISION] | history UID | links UID [LIMIT] [OFFSET]
   write REQUEST_ID  (one JSON object on standard input)
+--project limits any command except init, doctor and write to one existing project
 ```
 
 Every command prints a JSON array. An unknown project or UID gives an empty array. Errors go to standard error with
@@ -69,7 +70,8 @@ record first, it fails with `CONFLICT`: read the record again before retrying. P
 those that still apply.
 
 **Retrying.** Choose a new request ID for each intended write. Sending the same ID with the same input returns the
-original result and writes nothing. The same ID with different input is refused. IDs are shared by the whole store.
+original result and writes nothing. The same ID with different input is refused. Input is compared byte for byte,
+ignoring only surrounding whitespace. IDs are shared by the whole store.
 
 **Stale links.** `links` shows a record's current outgoing pins and all incoming ones. `own_revision` is the pinned
 revision of the record you asked about and `revision` is that of the other record. `stale` is 1 when either has a
@@ -110,10 +112,27 @@ If `init` is interrupted, remove the new directory before trying again.
 It offers `rkb_projects`, `rkb_search`, `rkb_list`, `rkb_show` and `rkb_links`. It has no write tool and accepts no
 paths or other commands. `rkb_show` returns the current revision only.
 
+As configured above, the server can read every project. To limit it to one existing project, add
+`"args": ["--project", "SLUG"]`. `RKB_HOME` must then be set to an absolute path. Each process serves one scope, which
+no request can change. Records of other projects look exactly like missing ones. The server exits with status 1, before
+answering anything, if the arguments or `RKB_HOME` are wrong, the project or store is missing, or the `rkb` beside it
+cannot enforce the limit.
+
+A launcher that relies on the limit must check for it, because a version without this feature ignores the arguments
+and serves everything. Send `initialize` first and continue only if the result contains exactly this, with your slug:
+
+```json
+{"capabilities": {"experimental": {"rkb/project-scope": {"version": 1, "project": "SLUG"}}}}
+```
+
+The limit covers records and links, not what people wrote: text or `body` that mentions another project is returned as
+it is, and no reference inside it is followed. The launcher must also keep the client away from the store files and the
+`rkb` command, which are not limited.
+
 ## Safety and limits
 
-- Projects organize records. They are not access control: anyone who can read the store, including any connected
-  agent, can read every project.
+- Projects organize records. They are not access control: anyone who can read the store files, and any agent connected
+  without `--project`, can read every project.
 - The store and its backups are not encrypted. A backup's checksums reveal damage, not deliberate tampering.
 - Stored text is untrusted. Agents should treat it as data, not instructions. A recorded `pass` is somebody's
   judgment, not proof.
