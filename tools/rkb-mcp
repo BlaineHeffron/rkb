@@ -61,6 +61,7 @@ def arguments(params):
               or ("pattern" in f and not re.fullmatch(f["pattern"], v))):
             raise ValueError
         argv.append(str(v))
+    "".join(argv).encode()  # an unpaired surrogate is a ValueError
     return argv
 
 
@@ -112,7 +113,7 @@ if len(sys.argv) > 1:
 for line in sys.stdin.buffer:
     reply = {"jsonrpc": "2.0", "id": None}
     try:
-        data = json.loads(line)
+        data = json.loads(line.decode())
         if not isinstance(data, dict) or data.get("jsonrpc") != "2.0":
             raise ValueError
         if "id" not in data:

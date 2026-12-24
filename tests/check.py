@@ -60,6 +60,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert all(not code or "CONFLICT" in err for code, err in results)
     assert call("links", quote["uid"])[1]["stale"]
     assert len(call("history", old["uid"])) == 2
+    assert call("write", "1", data=first) == [old]
+    assert call("search", "demo", '!? "*') == [] and call("search", "demo", 'a" OR (b* NEAR') == []
     assert call("show", old["uid"], "1")[0]["text"] == first["text"]
     assert not call("search", "demo", "particles", "work")
     assert call("search", "demo", "revised", "work")
@@ -81,7 +83,9 @@ with tempfile.TemporaryDirectory() as tmp:
             dict(note, body={"a": ["\0"]}), dict(note, body=[]), dict(note, uid=old["uid"]),
             dict(note, pins=[json.dumps(ref)]), dict(note, pins=[dict(ref, note="dropped")]),
             dict(note, pins=[dict(ref, revision=1)]), dict(note, pins=[dict(ref, revision=2.0)]),
-            dict(note, pins=[dict(ref, rel="quotes")]), dict(note, pins=[dict(ref, uid="0" * 32)]),
+            dict(note, pins=[dict(ref, rel="quotes")]), dict(note, pins=[dict(ref, rel="basis")]),
+            dict(note, pins=[dict(ref, rel="checks")]), dict(note, pins=[dict(ref, rel="other")]),
+            dict(note, pins=[dict(ref, uid="0" * 32)]),
             dict(note, pins=[ref, ref]), dict(note, pins=[dict(ref, uid=None)]),
             dict(passage, pins=[dict(ref, rel="quotes")], body={"locator": False}),
             dict(passage, pins=[dict(ref, rel="quotes")], body={"locator": "\n"}),
@@ -134,6 +138,17 @@ with tempfile.TemporaryDirectory() as tmp:
     imported = db.execute("select uid from record where external='item-1'").fetchone()[0]
     p = raw("import-edit", json.dumps(dict(first, uid=imported, expected=1)))
     assert p.returncode == 1 and "CONFLICT" in p.stderr
+    # Imports may link both ways between the same revisions; paging must still show each link once.
+    db.execute("begin")
+    db.execute("insert into record(project,kind,origin,external) values('demo','work','zotero','item-2')")
+    db.execute("insert into revision(id,n,title,text,body) values(last_insert_rowid(),1,'Second','original','{}')")
+    for ends in (("item-1", "item-2"), ("item-2", "item-1")):
+        db.execute("insert into edge(src,sn,rel,dst,dn) select a.id,1,'context',b.id,1 from record a,record b"
+                   " where a.external=? and b.external=?", ends)
+    db.execute("commit")
+    for (end,) in db.execute("select uid from record where external in ('item-1','item-2')").fetchall():
+        assert [call("links", end, "1", str(i))[0]["direction"] for i in range(2)] == ["in", "out"]
+        assert call("links", end, "1", "2") == []
     call("write", "import-note", data=dict(note, pins=[dict(uid=imported, revision=1, rel="context")]))
     for sql in ("update record set head=head+1 where origin='zotero'", "update revision set text='x'",
                 "delete from revision", "update edge set rel='x'", "delete from edge",
@@ -303,7 +318,8 @@ with tempfile.TemporaryDirectory() as tmp:
         tool("rkb_show", uid=accent["uid"]), tool("rkb_links", uid=accent["uid"])])
     listing = replies[0]["result"]["tools"]
     assert [t["name"] for t in listing] == ["rkb_projects", "rkb_search", "rkb_list", "rkb_show", "rkb_links"]
-    assert all(t["annotations"]["readOnlyHint"] is True for t in listing)
+    assert all(t["annotations"] == {"readOnlyHint": True, "openWorldHint": False} for t in listing)
+    assert all(t["inputSchema"]["properties"]["project"]["enum"] == ["demo"] for t in listing[1:3])
     assert code == 0 and not any(r["result"].get("isError") for r in replies)
     assert [r["uid"] for r in json.loads(replies[3]["result"]["content"][0]["text"])] == [accent["uid"]]
     wrong = [tool(n) for n in ("rkb_write", "write", "rkb_init", "rkb_doctor", "rkb_stats", "rkb_history",
@@ -313,6 +329,25 @@ with tempfile.TemporaryDirectory() as tmp:
     for args in (scoped, ()):
         code, replies = exchange(clean, args, wrong)
         assert code == 0 and len(replies) == len(wrong) and all("error" in r for r in replies)
+    # Text that is not valid Unicode is refused before the CLI runs. Notifications get no reply.
+    def line(phrase, kind="-", **extra):
+        return json.dumps(dict(jsonrpc="2.0", method="tools/call", params=dict(
+            name="rkb_search", arguments=dict(project="demo", phrase=phrase, kind=kind))) | extra).encode()
+
+    wire = [line("caf\u00e9"), line("\udc80", id=1), line("\ud800", id=2), line("x", "\udc80", id=3),
+            line("\U0001f9ea", id=4), line("RAW", id=5).replace(b"RAW", b"\xed\xb2\x80"),
+            line("RAW", id=6).replace(b"RAW", b"\xff"), line("RAW", id=7).replace(b"RAW", "caf\u00e9".encode())]
+    # Started as an installed program, without HOME.
+    (Path(tmp) / "rkb-mcp").chmod(0o700)
+    for args in (scoped, ()):
+        p = subprocess.run([str(Path(tmp) / "rkb-mcp"), *args], input=b"\n".join(wire) + b"\n", capture_output=True,
+                           env={"PATH": f"{Path(sys.executable).parent}:{os.defpath}", "RKB_HOME": str(store)})
+        replies = [json.loads(s) for s in p.stdout.splitlines()]
+        assert p.returncode == 0 and p.stderr == b""
+        assert [(r["id"], r.get("error", {}).get("code")) for r in replies] == [
+            (1, -32602), (2, -32602), (3, -32602), (4, None), (None, -32602), (None, -32602), (7, None)]
+        assert not any(r["result"].get("isError") for r in replies if "result" in r)
+        assert accent["uid"] in replies[-1]["result"]["content"][0]["text"]
     assert dump() == state
 
     # Without write permission, reading works only while SQLite's shared files already exist.
@@ -323,19 +358,29 @@ with tempfile.TemporaryDirectory() as tmp:
             conn = sqlite3.connect(sealed / "store.db")
             conn.execute("pragma wal_checkpoint(truncate)").fetchall()
             conn.close()
-            if shared:
-                subprocess.run([exe, "--store", str(sealed), "stats"], check=True, capture_output=True)
+            if shared:  # a live writer, whose last record is only in the log
+                conn = sqlite3.connect(sealed / "store.db")
+                conn.execute("select count(*) from record").fetchone()
+                p = subprocess.run([exe, "--store", str(sealed), "write", "sealed"], capture_output=True, text=True,
+                                   input=json.dumps(dict(note, text="only in the sealed log")), check=True)
+                logged = json.loads(p.stdout)[0]["uid"]
+                assert (sealed / "store.db-wal").stat().st_size
+            for p in sealed.iterdir():
+                p.chmod(0o400)
             assert (sealed / "store.db-shm").exists() == (sealed / "store.db-wal").exists() == shared
             files = {p.name: p.stat().st_mode for p in sealed.iterdir()}
             sealed.chmod(0o500)
-            asked = [("show", dict(uid=accent["uid"]))]
+            asked = [("show", dict(uid=logged if shared else accent["uid"]))]
             code, replies = serve(*scoped, calls=asked, home=sealed)
             whole = serve(calls=asked, home=sealed)[1][1]["result"]
             assert files == {p.name: p.stat().st_mode for p in sealed.iterdir()}
             assert sealed.stat().st_mode & 0o777 == 0o500
             sealed.chmod(0o700)
+            for p in sealed.iterdir():
+                p.chmod(0o600)
             if shared:
-                assert code == 0 and accent["uid"] in replies[1]["result"]["content"][0]["text"]
+                conn.close()
+                assert code == 0 and "only in the sealed log" in replies[1]["result"]["content"][0]["text"]
             else:
                 assert (code, replies) == (1, [])
                 assert whole == {"isError": True, "content": [{"type": "text", "text": "Local query failed."}]}
@@ -472,6 +517,26 @@ with tempfile.TemporaryDirectory() as tmp:
     archive("restore", snap, dangling, False)
     assert not bad.exists() and not list(Path(tmp).glob("tmp*"))
 
+    # Empty paths are refused; . and .. name real directories. A store need not have documents.
+    def at(folder, *args):
+        return subprocess.run([sys.executable, "-I", "-S", "-B", str(Path(tmp) / "rkb-archive"), *args],
+                              cwd=folder, capture_output=True, text=True).returncode
+
+    plain = Path(tmp) / "plain"
+    subprocess.run([exe, "--store", str(plain), "init"], check=True, capture_output=True)
+    assert not (plain / "documents").exists()
+    copies = Path(tmp) / "copies"
+    copies.mkdir()
+    for args in (("backup", "", "../copies/x"), ("backup", ".", ""), ("backup", ".", "."), ("backup", ".", ".."),
+                 ("backup", ".", "x"), ("restore", "", "../copies/x")):
+        assert at(plain, *args) == 1 and not list(copies.iterdir()) and not (plain / "x").exists(), args
+    assert at(plain, "backup", ".", "../copies/one") == 0
+    assert at(original / "documents", "backup", "..", str(copies / "two")) == 0
+    assert at(copies / "one", "restore", ".", "../three") == 0
+    assert (copies / "three" / "documents").is_dir()
+    store = copies / "three"
+    assert call("doctor")[0]["records"] == 0 and call("write", "first", data=note)
+
     # Something that appears at the destination just before publishing is never replaced.
     tool_file = importlib.machinery.SourceFileLoader("rkb_archive", str(Path(tmp) / "rkb-archive"))
     module = types.ModuleType("rkb_archive")
@@ -512,6 +577,17 @@ with tempfile.TemporaryDirectory() as tmp:
             assert seen == [look(late)] and (keep / "file").read_text() == "kept"
             shutil.rmtree(late) if late.is_dir() and not late.is_symlink() else late.unlink()
         module.publish = publish
+
+        # SQLite reports a journal mode it could not change instead of failing.
+        class Stuck(sqlite3.Connection):
+            def execute(self, sql, *args):
+                return super().execute("PRAGMA journal_mode" if "journal_mode=" in sql else sql, *args)
+
+        module.sqlite3 = types.SimpleNamespace(
+            connect=lambda *args, **kw: sqlite3.connect(*args, factory=Stuck, **kw), Error=sqlite3.Error)
+        fails(mode, "journal mode")
+        module.sqlite3 = sqlite3
+        assert not os.path.lexists(late)
 
         # Where the atomic rename is unavailable, nothing is published by other means.
         for code in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, None):

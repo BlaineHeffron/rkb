@@ -251,7 +251,7 @@ fn run() -> Result<()> {
             FROM record r JOIN edge ON (src=r.id OR dst=r.id) JOIN record s ON s.id=src JOIN record d ON d.id=dst
             JOIN record other ON other.id=CASE WHEN src=r.id THEN dst ELSE src END
             JOIN revision v ON v.id=other.id AND v.n=CASE WHEN src=r.id THEN dn ELSE sn END
-            WHERE r.uid={uid} AND {} AND s.project=d.project AND (src!=r.id OR sn=r.head) ORDER BY rel,other.uid,sn,dn,detail {}",only("r.project"),page(a,2)?))?
+            WHERE r.uid={uid} AND {} AND s.project=d.project AND (src!=r.id OR sn=r.head) ORDER BY rel,other.uid,sn,dn,detail,src=r.id {}",only("r.project"),page(a,2)?))?
         }
         ("list",3..=5)|("search",3..=6)=>{
             let search=a[0]=="search";

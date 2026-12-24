@@ -104,7 +104,8 @@ def copy_store(mode, src, dst):
             snapshot = sqlite3.connect(target)
             try:
                 source.backup(snapshot)
-                snapshot.execute("PRAGMA journal_mode=DELETE")
+                require(snapshot.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",),
+                        "cannot set snapshot journal mode")
             finally:
                 source.close()
                 snapshot.close()
@@ -123,7 +124,8 @@ def copy_store(mode, src, dst):
         else:
             live = sqlite3.connect(target)
             try:
-                live.execute("PRAGMA journal_mode=WAL")
+                require(live.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",),
+                        "cannot set store journal mode")
             finally:
                 live.close()
         for path in (*stage.rglob("*"), stage):
@@ -135,7 +137,8 @@ def copy_store(mode, src, dst):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    if len(sys.argv) != 4:
+    # An empty path would otherwise mean the current directory.
+    if len(sys.argv) != 4 or not all(sys.argv):
         sys.exit("rkb-archive backup|restore SOURCE NEW_DESTINATION")
     try:
         copy_store(sys.argv[1], Path(sys.argv[2]).absolute(), Path(sys.argv[3]).absolute())

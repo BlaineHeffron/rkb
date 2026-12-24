@@ -137,9 +137,10 @@ it is, and no reference inside it is followed. The launcher must also keep the c
 `rkb` command, which are not limited.
 
 The server needs only `PATH`, to find `python3`, and `RKB_HOME`. It never writes records, but SQLite needs to create
-`store.db-wal` and `store.db-shm` in the store directory when they are absent. Without write permission there, reads
-work only while both files exist. Otherwise a limited server exits at startup, and an unlimited one reports that the
-query failed.
+`store.db-wal` and `store.db-shm` in the store directory when they are absent. Without write permission, reads work
+only while both files exist and are readable. This is tested on Linux with a read-only directory and read-only files;
+other systems may differ. If the files are missing, a limited server exits at startup, and an unlimited one reports
+that the query failed.
 
 ## Safety and limits
 
