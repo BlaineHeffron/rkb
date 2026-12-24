@@ -6,7 +6,7 @@ changed. Everything lives in one SQLite database on your machine. The software m
 
 ## Set up
 
-You need Linux or another Unix, Rust, Python 3.11 or newer for the two tools, and SQLite with FTS5 (library and
+You need Linux, Rust, Python 3.11 or newer for the two tools, and SQLite with FTS5 (library and
 development files). Use SQLite 3.45.1 or newer for both Rust and Python; older versions are untested and may check less.
 Testing uses Linux, Rust 1.98 and Python 3.12. There are no other dependencies.
 
@@ -89,7 +89,12 @@ rkb --store /path/to/new-store doctor
 
 A backup can run while the store is in use. Both commands need a destination that does not exist, check the database
 and the checksum of every document it lists, and put the result in place only when complete. They refuse damaged,
-missing or linked files. Do not copy a live `store.db` by hand, because recent writes may still be in its journal.
+missing or linked files, and never replace anything, even an empty directory that appears during the run. Do not copy
+a live `store.db` by hand, because recent writes may still be in its journal.
+
+Putting the result in place uses Linux's `renameat2` with `RENAME_NOREPLACE`. This needs kernel 3.15 or newer, a C
+library that provides it, such as glibc 2.28 or newer, and support in the destination's filesystem, which some network
+filesystems lack. Without it, both commands stop with an error and leave nothing behind.
 
 `doctor` checks the database, its search index, revision sequences and project boundaries. It does not read document
 files; a backup does. If a run is killed, a `tmp*` directory holding a partial copy may remain beside the destination.

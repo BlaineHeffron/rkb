@@ -1,5 +1,7 @@
 #!/usr/bin/env -S python3 -I -S -B
 """Make or restore an RKB snapshot. Always use a fresh destination."""
+import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -43,6 +45,21 @@ def sync(path):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def publish(stage, dst):
+    """Rename in one step that fails if anything is at dst; a plain rename replaces an empty directory."""
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    require(sys.platform == "linux" and rename is not None, "atomic publish needs Linux renameat2")
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    cwd, no_replace = -100, 1  # AT_FDCWD, RENAME_NOREPLACE
+    if rename(cwd, os.fsencode(stage), cwd, os.fsencode(dst), no_replace) != 0:
+        code = ctypes.get_errno()
+        require(code != errno.EEXIST, "destination must be new")
+        require(code not in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP),
+                "atomic publish is not supported by this system or filesystem")
+        raise OSError(code, os.strerror(code), str(dst))
 
 
 def digest(file):
@@ -111,8 +128,7 @@ def copy_store(mode, src, dst):
                 live.close()
         for path in (*stage.rglob("*"), stage):
             sync(path)
-        require(not os.path.lexists(dst), "destination exists")
-        stage.rename(dst)
+        publish(stage, dst)
         sync(dst.parent)
         print(json.dumps({"result": mode, "documents": len(result["documents"])}))
 

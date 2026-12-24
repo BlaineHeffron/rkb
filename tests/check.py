@@ -1,6 +1,9 @@
 """Run with python3 -I -B tests/check.py /absolute/path/to/rkb."""
 import concurrent.futures
+import ctypes
+import errno
 import hashlib
+import importlib.machinery
 import json
 import os
 from pathlib import Path
@@ -9,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import types
 
 exe = str(Path(sys.argv[1]).resolve())
 
@@ -467,4 +471,60 @@ with tempfile.TemporaryDirectory() as tmp:
     dangling.symlink_to("nowhere")
     archive("restore", snap, dangling, False)
     assert not bad.exists() and not list(Path(tmp).glob("tmp*"))
+
+    # Something that appears at the destination just before publishing is never replaced.
+    tool_file = importlib.machinery.SourceFileLoader("rkb_archive", str(Path(tmp) / "rkb-archive"))
+    module = types.ModuleType("rkb_archive")
+    tool_file.exec_module(module)
+    publish, load = module.publish, ctypes.CDLL
+    late = Path(tmp) / "late"
+    keep = Path(tmp) / "keep"
+    keep.mkdir()
+    (keep / "file").write_text("kept")
+
+    def fails(mode, message):
+        try:
+            module.copy_store(mode, original if mode == "backup" else snap, late)
+        except ValueError as err:
+            assert message in str(err), err
+        else:
+            raise AssertionError("published")
+        assert not list(Path(tmp).glob("tmp*"))
+
+    def look(path):
+        info = os.lstat(path)
+        return (info.st_ino, info.st_mode, info.st_mtime_ns, os.readlink(path) if path.is_symlink() else None,
+                path.read_text() if path.is_file() else None,
+                [(p.name, p.read_text()) for p in path.iterdir()] if path.is_dir() else None)
+
+    for mode in ("backup", "restore"):
+        for appear in (late.mkdir, lambda: shutil.copytree(keep, late), lambda: late.write_text("kept"),
+                       lambda: late.symlink_to("nowhere"), lambda: late.symlink_to(keep)):
+            seen = []
+
+            def interrupted(stage, dst):
+                appear()
+                seen.append(look(late))
+                publish(stage, dst)
+
+            module.publish = interrupted
+            fails(mode, "destination must be new")
+            assert seen == [look(late)] and (keep / "file").read_text() == "kept"
+            shutil.rmtree(late) if late.is_dir() and not late.is_symlink() else late.unlink()
+        module.publish = publish
+
+        # Where the atomic rename is unavailable, nothing is published by other means.
+        for code in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, None):
+            library = types.SimpleNamespace()
+            if code is not None:
+                def renameat2(*_):
+                    ctypes.set_errno(code)
+                    return -1
+                library.renameat2 = renameat2
+            ctypes.CDLL = lambda *_, **__: library
+            try:
+                fails(mode, "atomic publish")
+            finally:
+                ctypes.CDLL = load
+            assert not os.path.lexists(late)
     print("PASS live backup, fresh restore, overwrite refusal, links, missing and corrupt content")
