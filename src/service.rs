@@ -1,7 +1,9 @@
-//! A prototype queue that gives cooperating local processes one SQLite writer, over a Unix socket.
+//! A prototype queue that gives cooperating local processes one SQLite writer, and scoped reads, over a Unix socket.
+//! One thread runs every request, so reads and writes take turns.
 //! One mutex guards every decision about permission. No SQL, file or socket work happens while it is held.
 use crate::{
-    commit, db::Db, locate, valid_request, Error, Outcome, Query, Session, MAX_INPUT, SUFFIXES,
+    commit, db::Db, locate, valid_request, Error, Outcome, Page, Query, Session, MAX_INPUT,
+    SUFFIXES,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -25,16 +27,25 @@ use std::{
 mod tests;
 
 const VERSION: &str = "rkb-queue/1";
+/// Reads have a protocol of their own, so the one for writes stays as it was.
+const READ_VERSION: &str = "rkb-read/1";
 const SOCKET: &str = "queue.sock";
 const MAX_PROJECTS: usize = 8;
 /// Connections whose request is not admitted yet.
 const MAX_ARRIVING: usize = 16;
-/// Admitted requests of one project. Each holds at most one record, so this also bounds the bytes accepted.
+/// Admitted requests of one project. Each holds at most one record or one result, so this also bounds the memory.
 const MAX_ADMITTED: usize = 8;
 /// The longest line in either direction, in bytes.
 const MAX_LINE: usize = 1024;
+/// The longest query, in bytes.
+const MAX_QUERY: usize = 4096;
+/// The longest result of a query, in bytes. Any record that a write accepts fits.
+const MAX_RESULT: usize = 2 * MAX_INPUT;
+/// The rows in it, each with a separator. Three bytes are for what surrounds them.
+const MAX_ROWS: usize = MAX_RESULT - 3;
 /// How often an idle thread looks again.
 const TICK: Duration = Duration::from_millis(20);
+/// For a whole reply, however slowly the client takes it.
 const SEND: Duration = Duration::from_secs(1);
 
 const HELD: &str = "project is held";
@@ -45,6 +56,8 @@ const BUSY: &str = "busy";
 const CANCELLED: &str = "cancelled";
 const UNSAFE: &str = "store is not safe to open";
 const RETRY: &str = "retry with the same request id and record";
+/// The status of a result. Its detail follows the line instead of being in it.
+const ROWS: &str = "rows";
 
 /// Header and record are each timed on their own. The total runs from the connection to the decision to commit.
 #[derive(Clone, Copy)]
@@ -85,7 +98,7 @@ trait Steps: Send + Sync {
 struct Normal;
 impl Steps for Normal {}
 
-/// The one line that ends a request: a status and a detail.
+/// What ends a request: a status and a detail.
 #[derive(Debug)]
 struct Reply(&'static str, String);
 /// A rule forbids this request.
@@ -100,28 +113,45 @@ fn unknown(why: &str) -> Reply {
     Reply("unknown", why.into())
 }
 
+/// The core refused or failed a request, which stored nothing.
+fn failed(e: Error) -> Reply {
+    match e.code {
+        None => refused(&e.text),
+        Some(5) => not_run("store is busy"),
+        Some(_) => not_run("store error"),
+    }
+}
+/// Whether an error says something bad about the disk. A failed statement (1), a busy store (5) and a broken
+/// constraint (19) do not.
+fn doubtful(e: &Error) -> bool {
+    e.code.is_some_and(|c| ![1, 5, 19].contains(&c))
+}
+
 /// How an admitted request ended.
 enum End {
     NotRun(&'static str),
     Ran(Outcome),
+    Read(crate::Result<String>),
 }
 impl End {
     /// Called with the state locked, this is the point where a receipt is released. A later hold does not take it back.
     /// Without permission, nothing may tell that a write is stored, or suggest that a stored one is not.
-    fn reply(self, open: bool) -> Reply {
+    /// What a query found is released only if the query could still start now.
+    fn reply(self, open: bool, allowed: Result<(), &'static str>) -> Reply {
         let (status, receipt) = match self {
             End::NotRun(why) => return not_run(why),
+            End::Read(result) => {
+                return match (allowed, result) {
+                    (Err(why), _) => not_run(why),
+                    (Ok(()), Ok(rows)) => Reply(ROWS, rows),
+                    (Ok(()), Err(e)) => failed(e),
+                }
+            }
             End::Ran(Outcome::Rejected(_)) if !open => return not_run(HELD),
             End::Ran(_) if !open => return unknown(HELD),
             End::Ran(Outcome::Committed(receipt)) => ("committed", receipt),
             End::Ran(Outcome::Replayed(receipt)) => ("replayed", receipt),
-            End::Ran(Outcome::Rejected(e)) => {
-                return match e.code {
-                    None => refused(&e.text),
-                    Some(5) => not_run("store is busy"),
-                    Some(_) => not_run("store error"),
-                }
-            }
+            End::Ran(Outcome::Rejected(e)) => return failed(e),
             End::Ran(Outcome::Unknown(_)) => {
                 return unknown(RETRY)
             }
@@ -133,15 +163,20 @@ impl End {
     }
 }
 
+enum Work {
+    Write { request: String, record: String },
+    /// With `write`, this also needs a store that can be written.
+    Read { query: String, write: bool },
+}
 struct Job {
     id: u64,
-    request: String,
-    record: String,
+    work: Work,
     /// To look for a closed connection just before the decision to commit.
     stream: Arc<UnixStream>,
 }
 struct Project {
     slug: String,
+    writable: bool,
     open: bool,
     waiting: VecDeque<Job>,
 }
@@ -264,7 +299,7 @@ impl Shared {
             if let Some((slug, job)) = state.next() {
                 drop(state);
                 let id = job.id;
-                let (end, doubt) = self.write(&slug, job);
+                let (end, doubt) = self.perform(&slug, job);
                 self.steps.at(Step::Finished);
                 state = self.lock();
                 state.halted |= doubt;
@@ -279,14 +314,26 @@ impl Shared {
     }
     /// Runs one request. Also tells whether the store is now in doubt, so that no other may run. The job ends here,
     /// so that only its own thread still holds the connection when the end is known.
-    fn write(&self, slug: &str, job: Job) -> (End, bool) {
+    fn perform(&self, slug: &str, job: Job) -> (End, bool) {
         // Sessions open the store by its path, so its identity is checked before, just before COMMIT, and after.
         let check = || check_store(&self.store, self.locked);
-        let session = check().and_then(|_| Session::open(&self.store, Some(slug), true));
+        let write = !matches!(job.work, Work::Read { write: false, .. });
+        let session = check().and_then(|_| Session::open(&self.store, Some(slug), write));
         let session = match session {
             Ok(session) => session,
             Err(e) if e.code == Some(5) => return (End::NotRun("store is busy"), false),
             Err(_) => return (End::NotRun(UNSAFE), true),
+        };
+        let (request, record) = match &job.work {
+            Work::Write { request, record } => (request, record),
+            Work::Read { query, .. } => {
+                let rows = parse_query(query).and_then(|q| session.read_within(q, MAX_ROWS));
+                if check().is_err() {
+                    return (End::NotRun(UNSAFE), true);
+                }
+                let doubt = rows.as_ref().is_err_and(doubtful);
+                return (End::Read(rows.map(|rows| format!("[{}]\n", rows.join(",")))), doubt);
+            }
         };
         let mut stopped = None;
         let allow = || -> crate::Result<()> {
@@ -301,7 +348,7 @@ impl Shared {
                 why.into()
             })
         };
-        let outcome = session.write_if(&job.request, &job.record, allow, |db| {
+        let outcome = session.write_if(request, record, allow, |db| {
             self.steps.at(Step::Committing);
             self.steps.commit(db)
         });
@@ -311,8 +358,7 @@ impl Shared {
         let outcome = check().map_or_else(Outcome::Unknown, |_| outcome);
         let doubt = match &outcome {
             Outcome::Unknown(_) => true,
-            // A failed statement (1), a busy store (5) and a broken constraint (19) say nothing bad about the disk.
-            Outcome::Rejected(Error { code: Some(c), .. }) => ![1, 5, 19].contains(c),
+            Outcome::Rejected(e) => doubtful(e),
             _ => false,
         };
         (End::Ran(outcome), doubt)
@@ -354,10 +400,11 @@ impl Place {
             id: None,
         })
     }
-    fn admit(&mut self, slug: &str) -> Result<(), Reply> {
+    fn admit(&mut self, slug: &str, write: bool) -> Result<(), Reply> {
         let mut state = self.shared.lock();
-        let Some(project) = state.project(slug) else {
-            return Err(refused("project is not writable"));
+        let project = state.project(slug).filter(|p| state.projects[*p].writable || !write);
+        let Some(project) = project else {
+            return Err(refused(if write { "project is not writable" } else { "project is not readable" }));
         };
         state.available(project).map_err(not_run)?;
         if state.admitted(project) >= MAX_ADMITTED {
@@ -377,19 +424,19 @@ impl Place {
         Ok(())
     }
     /// Queues an admitted request, waits for its end, and decides the reply.
-    fn run(&self, id: u64, request: String, record: String, stream: &Arc<UnixStream>) -> Reply {
+    fn run(&self, id: u64, work: Work, stream: &Arc<UnixStream>) -> Reply {
         let mut state = self.shared.lock();
         if let Err(why) = state.check(id) {
             return not_run(why);
         }
         let project = state.requests[&id].project;
-        let job = Job { id, request, record, stream: stream.clone() };
+        let job = Job { id, work, stream: stream.clone() };
         state.projects[project].waiting.push_back(job);
         self.shared.changed.notify_all();
         loop {
             let end = state.requests.get_mut(&id).and_then(|r| r.end.take());
             if let Some(end) = end {
-                return end.reply(state.projects[project].open);
+                return end.reply(state.projects[project].open, state.check(id));
             }
             // A waiting request has been swept by now, so this one was running.
             if state.failed {
@@ -491,9 +538,9 @@ fn exchange(stream: &Arc<UnixStream>, place: &mut Place) -> Result<Reply, Reply>
         return Err(refused("peer is not allowed"));
     }
     let limits = place.shared.limits;
-    let header = read_header(place, stream, place.since + limits.header)?;
-    let (slug, request, length) = parse(&header)?;
-    place.admit(slug)?;
+    let line = read_header(place, stream, place.since + limits.header)?;
+    let Header { slug, write, request, length } = parse(&line)?;
+    place.admit(slug, write)?;
     let Some(id) = place.id else {
         return Err(not_run(BUSY));
     };
@@ -506,16 +553,39 @@ fn exchange(stream: &Arc<UnixStream>, place: &mut Place) -> Result<Reply, Reply>
         got += read(place, stream, &mut record[got..], until)?;
     }
     let record = String::from_utf8(record).map_err(|_| refused("record must be UTF-8"))?;
-    // A reply that does not fit at once is lost.
+    // From here on, only send() decides how long a reply may take.
     stream.set_nonblocking(true).map_err(failed)?;
     if gone(stream) {
         return Err(not_run(CANCELLED));
     }
-    Ok(place.run(id, request.into(), record, stream))
+    let work = match request {
+        Some(request) => Work::Write { request: request.into(), record },
+        None => Work::Read { query: record, write },
+    };
+    Ok(place.run(id, work, stream))
 }
 fn send(mut stream: &UnixStream, Reply(status, detail): &Reply) {
-    // Nothing can be done about a lost reply. The client must treat it as unknown.
-    let _ = stream.write_all(format!("{status}\t{detail}\n").as_bytes());
+    let (line, rest) = match *status {
+        ROWS => (format!("{ROWS}\t{}\n", detail.len()), detail.as_str()),
+        _ => (format!("{status}\t{detail}\n"), ""),
+    };
+    let until = Instant::now() + SEND;
+    for mut part in [line.as_bytes(), rest.as_bytes()] {
+        while !part.is_empty() {
+            // Nothing can be done about a lost reply. The client must treat it as unknown.
+            if Instant::now() >= until {
+                return;
+            }
+            match stream.write(part) {
+                Ok(n) => part = &part[n..],
+                Err(e) => match e.kind() {
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut => thread::sleep(Duration::from_millis(1)),
+                    ErrorKind::Interrupted => {}
+                    _ => return,
+                },
+            }
+        }
+    }
 }
 /// Reads what has arrived, waiting until one fixed moment, however slowly the client sends.
 fn read(
@@ -559,23 +629,61 @@ fn read_header(place: &Place, stream: &UnixStream, until: Instant) -> Result<Str
     }
     Err(refused("invalid request"))
 }
-/// Gives the project, request ID and record length.
-fn parse(line: &str) -> Result<(&str, &str, usize), Reply> {
-    let fields: Vec<&str> = line.split('\t').collect();
-    if fields[0] != VERSION {
-        return Err(refused("unsupported protocol version"));
-    }
-    let [_, intent, slug, request, length] = fields[..] else {
-        return Err(refused("invalid request"));
+/// What the first line asks for.
+struct Header<'a> {
+    slug: &'a str,
+    /// Whether the project must be writable.
+    write: bool,
+    /// The request ID of a write. A query has none.
+    request: Option<&'a str>,
+    /// The size of the record or query that follows.
+    length: usize,
+}
+fn parse(line: &str) -> Result<Header<'_>, Reply> {
+    let size = |text: &str, most: usize, why: &str| {
+        let length = text.parse::<usize>().ok().filter(|n| (1..=most).contains(n));
+        length.ok_or_else(|| refused(why))
     };
-    if intent != "write" {
-        return Err(refused("only write is served"));
+    let fields: Vec<&str> = line.split('\t').collect();
+    match fields[..] {
+        [VERSION, "write", slug, request, length] => {
+            valid_request(request, true).map_err(|e| refused(&e.text))?;
+            let length = size(length, MAX_INPUT, "record length is out of range")?;
+            Ok(Header { slug, write: true, request: Some(request), length })
+        }
+        [VERSION, _, _, _, _] => Err(refused("only write is served")),
+        [READ_VERSION, access @ ("read" | "write"), slug, length] => {
+            let length = size(length, MAX_QUERY, "query length is out of range")?;
+            Ok(Header { slug, write: access == "write", request: None, length })
+        }
+        [VERSION | READ_VERSION, ..] => Err(refused("invalid request")),
+        _ => Err(refused("unsupported protocol version")),
     }
-    valid_request(request, true).map_err(|e| refused(&e.text))?;
-    match length.parse::<usize>() {
-        Ok(length) if (1..=MAX_INPUT).contains(&length) => Ok((slug, request, length)),
-        _ => Err(refused("record length is out of range")),
-    }
+}
+/// A query is the arguments of the same `rkb` command, all of them given, with a NUL between them.
+fn parse_query(text: &str) -> crate::Result<Query<'_>> {
+    let number = |text: &str| text.parse::<usize>().map_err(|_| Error::from("invalid integer"));
+    let page = |limit: &str, offset: &str| -> crate::Result<Page> {
+        Ok(Page { limit: number(limit)?, offset: number(offset)? })
+    };
+    let args: Vec<&str> = text.split('\0').collect();
+    Ok(match args[..] {
+        ["projects"] => Query::Projects,
+        ["search", project, phrase, kind, limit, offset] => Query::Search {
+            project,
+            phrase,
+            kind: Some(kind).filter(|k| *k != "-"),
+            page: page(limit, offset)?,
+        },
+        ["list", project, kind, limit, offset] => Query::List {
+            project,
+            kind: Some(kind).filter(|k| *k != "-"),
+            page: page(limit, offset)?,
+        },
+        ["show", uid] => Query::Show { uid, revision: None },
+        ["links", uid, limit, offset] => Query::Links { uid, page: page(limit, offset)? },
+        _ => return Err("invalid query".into()),
+    })
 }
 /// Whether the client closed its side, or broke the protocol by sending more. It takes nothing from the stream, so two
 /// threads may ask.
@@ -654,7 +762,7 @@ pub struct Policy<'a> {
     pub socket_dir: &'a Path,
     /// The only user whose processes may connect. It must be the one running the service.
     pub peer: u32,
-    /// The existing projects that can be opened for writing.
+    /// The existing projects that can be opened for reading and writing.
     pub projects: &'a [String],
 }
 
@@ -670,14 +778,29 @@ pub struct Service {
 }
 impl Service {
     pub fn start(policy: &Policy) -> crate::Result<Self> {
+        Self::start_with(policy, &[])
+    }
+    /// The same, with other existing projects that can be opened for reading only.
+    pub fn start_with(policy: &Policy, read_only: &[String]) -> crate::Result<Self> {
         if policy.peer != me() {
             return Err("the allowed peer must be the user running the service".into());
         }
-        Self::launch(policy, LIMITS, Box::new(Normal))
+        Self::launch_with(policy, read_only, LIMITS, Box::new(Normal))
     }
+    #[cfg(test)]
     fn launch(policy: &Policy, limits: Limits, steps: Box<dyn Steps>) -> crate::Result<Self> {
-        let count = policy.projects.len();
-        let unique = policy.projects.iter().collect::<HashSet<_>>().len() == count;
+        Self::launch_with(policy, &[], limits, steps)
+    }
+    fn launch_with(
+        policy: &Policy,
+        read_only: &[String],
+        limits: Limits,
+        steps: Box<dyn Steps>,
+    ) -> crate::Result<Self> {
+        let writable = policy.projects.iter().map(|slug| (slug, true));
+        let grants: Vec<_> = writable.chain(read_only.iter().map(|slug| (slug, false))).collect();
+        let count = grants.len();
+        let unique = grants.iter().map(|(slug, _)| slug).collect::<HashSet<_>>().len() == count;
         if !(1..=MAX_PROJECTS).contains(&count) || !unique {
             return Err("name 1 to 8 different projects".into());
         }
@@ -689,17 +812,18 @@ impl Service {
         // Locking the directory itself adds no file to the store. The lock ends with this process.
         lock.try_lock().map_err(|_| "store is in use by another queue service")?;
         check_store(store, locked)?;
-        for slug in policy.projects {
-            Session::open(store, Some(slug), true)?.read(Query::Projects)?;
+        for (slug, writable) in &grants {
+            Session::open(store, Some(slug), *writable)?.read_within(Query::Projects, MAX_ROWS)?;
         }
-        let project = |slug: &String| Project {
+        let project = |&(slug, writable): &(&String, bool)| Project {
             slug: slug.clone(),
+            writable,
             open: false,
             waiting: VecDeque::new(),
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                projects: policy.projects.iter().map(project).collect(),
+                projects: grants.iter().map(project).collect(),
                 requests: HashMap::new(),
                 last_id: 0,
                 turn: 0,
@@ -737,7 +861,8 @@ impl Service {
         Ok(service)
     }
 
-    /// Accepts writes to a project. Work from before a hold must have ended, so it cannot regain permission.
+    /// Accepts requests for a project, within what the policy allows. Work from before a hold must have ended, so it
+    /// cannot regain permission.
     pub fn open(&self, slug: &str) -> crate::Result<()> {
         let mut state = self.shared.lock();
         let project = state.project(slug).ok_or("project is not in the policy")?;

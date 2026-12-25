@@ -54,7 +54,8 @@ pub fn literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-pub struct Db(*mut c_void);
+/// The connection, and the most bytes that one query may collect.
+pub struct Db(*mut c_void, usize);
 impl Drop for Db {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -66,8 +67,13 @@ impl Drop for Db {
     }
 }
 
+struct Found {
+    rows: Vec<String>,
+    left: usize,
+    full: bool,
+}
 // SAFETY: sqlite3_exec calls synchronously with count valid fields. The
-// context points at query's live vector. No borrowed C storage escapes.
+// context points at query's live result. No borrowed C storage escapes.
 unsafe extern "C" fn collect(
     ctx: *mut c_void,
     count: c_int,
@@ -80,7 +86,14 @@ unsafe extern "C" fn collect(
     let Ok(text) = CStr::from_ptr(*values).to_str() else {
         return 1;
     };
-    (*(ctx as *mut Vec<String>)).push(text.to_owned());
+    let found = &mut *(ctx as *mut Found);
+    // One more for the separator that a caller puts after each row.
+    let Some(left) = found.left.checked_sub(text.len() + 1) else {
+        found.full = true;
+        return 1;
+    };
+    found.left = left;
+    found.rows.push(text.to_owned());
     0
 }
 
@@ -88,7 +101,7 @@ impl Db {
     pub fn open(file: &Path, write: bool, create: bool) -> Result<Self> {
         let filename =
             CString::new(file.as_os_str().as_encoded_bytes()).map_err(|_| "invalid path")?;
-        let mut db = Db(ptr::null_mut());
+        let mut db = Db(ptr::null_mut(), usize::MAX);
         let flags = 0x01000000
             | if create {
                 6
@@ -120,19 +133,26 @@ impl Db {
 
     pub fn query(&self, sql: &str) -> Result<Vec<String>> {
         let sql = CString::new(sql).map_err(|_| "NUL in query")?;
-        let mut rows: Vec<String> = Vec::new();
+        let mut found = Found { rows: Vec::new(), left: self.1, full: false };
         // SAFETY: the handle, input and callback storage live through exec.
         let code = unsafe {
             sqlite3_exec(
                 self.0,
                 sql.as_ptr(),
                 collect,
-                (&mut rows as *mut Vec<String>).cast(),
+                (&mut found as *mut Found).cast(),
                 ptr::null_mut(),
             )
         };
+        if found.full {
+            return Err("result is too large".into());
+        }
         self.check(code)?;
-        Ok(rows)
+        Ok(found.rows)
+    }
+    /// Makes any later query fail instead of collecting more bytes than this.
+    pub fn limit(&mut self, most: usize) {
+        self.1 = most;
     }
     fn check(&self, code: c_int) -> Result<()> {
         if code == 0 {
