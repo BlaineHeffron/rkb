@@ -2,9 +2,29 @@
 //! All statements return zero or more single-column text rows.
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
-use std::ptr;
+use std::{fmt, ptr};
 
-pub type Result<T> = std::result::Result<T, String>;
+/// `code` is SQLite's primary result code, or None when RKB itself found the problem.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Error {
+    pub code: Option<c_int>,
+    pub text: String,
+}
+impl From<&str> for Error {
+    fn from(text: &str) -> Self {
+        Error {
+            code: None,
+            text: text.into(),
+        }
+    }
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
 type Callback =
     unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int;
 #[link(name = "sqlite3")]
@@ -16,6 +36,7 @@ extern "C" {
         vfs: *const c_char,
     ) -> c_int;
     fn sqlite3_close(db: *mut c_void) -> c_int;
+    fn sqlite3_close_v2(db: *mut c_void) -> c_int;
     fn sqlite3_exec(
         db: *mut c_void,
         sql: *const c_char,
@@ -23,6 +44,7 @@ extern "C" {
         context: *mut c_void,
         error: *mut *mut c_char,
     ) -> c_int;
+    fn sqlite3_get_autocommit(db: *mut c_void) -> c_int;
     fn sqlite3_errmsg(db: *mut c_void) -> *const c_char;
     fn sqlite3_busy_timeout(db: *mut c_void, ms: c_int) -> c_int;
 }
@@ -38,7 +60,7 @@ impl Drop for Db {
         if !self.0.is_null() {
             // SAFETY: the handle belongs exclusively to this object.
             unsafe {
-                sqlite3_close(self.0);
+                sqlite3_close_v2(self.0);
             }
         }
     }
@@ -77,8 +99,12 @@ impl Db {
             }; // NOFOLLOW
                // SAFETY: filename is NUL-terminated and the output handle is unique.
         unsafe {
-            if sqlite3_open_v2(filename.as_ptr(), &mut db.0, flags, ptr::null()) != 0 {
-                return Err("cannot open store".into());
+            let code = sqlite3_open_v2(filename.as_ptr(), &mut db.0, flags, ptr::null());
+            if code != 0 {
+                return Err(Error {
+                    code: Some(code),
+                    text: "cannot open store".into(),
+                });
             }
             sqlite3_busy_timeout(db.0, 5000);
         }
@@ -96,21 +122,61 @@ impl Db {
         let sql = CString::new(sql).map_err(|_| "NUL in query")?;
         let mut rows: Vec<String> = Vec::new();
         // SAFETY: the handle, input and callback storage live through exec.
-        unsafe {
-            if sqlite3_exec(
+        let code = unsafe {
+            sqlite3_exec(
                 self.0,
                 sql.as_ptr(),
                 collect,
                 (&mut rows as *mut Vec<String>).cast(),
                 ptr::null_mut(),
-            ) != 0
-            {
-                return Err(CStr::from_ptr(sqlite3_errmsg(self.0))
-                    .to_string_lossy()
-                    .into_owned());
-            }
-        }
+            )
+        };
+        self.check(code)?;
         Ok(rows)
+    }
+    fn check(&self, code: c_int) -> Result<()> {
+        if code == 0 {
+            return Ok(());
+        }
+        // SAFETY: the handle is open, and the message is copied before any other call.
+        let text = unsafe { CStr::from_ptr(sqlite3_errmsg(self.0)) };
+        Err(Error {
+            code: Some(code),
+            text: text.to_string_lossy().into_owned(),
+        })
+    }
+    /// Whether no transaction is open. SQLite ends some by itself after an error.
+    pub fn idle(&self) -> bool {
+        // SAFETY: the handle is open.
+        unsafe { sqlite3_get_autocommit(self.0) != 0 }
+    }
+    /// Closes the connection and confirms it. If this fails, SQLite releases it once nothing uses it.
+    pub fn close(mut self) -> Result<()> {
+        // SAFETY: the handle belongs exclusively to this object, and stays open on failure.
+        self.check(unsafe { sqlite3_close(self.0) })?;
+        self.0 = ptr::null_mut();
+        Ok(())
+    }
+    /// Rolls back any open transaction, then closes. Success means that no lock or temporary object is left.
+    pub fn end(self) -> Result<()> {
+        if !self.idle() {
+            self.query("ROLLBACK")?;
+        }
+        if !self.idle() {
+            return Err("transaction still open".into());
+        }
+        self.close()
+    }
+    /// Makes closing fail, by leaving a statement unfinished until the guard is dropped.
+    #[cfg(test)]
+    pub fn obstruct(&self) -> Obstruction {
+        let mut statement = ptr::null_mut();
+        // SAFETY: the handle is open, the SQL is NUL-terminated and the tail may be null.
+        let code = unsafe {
+            sqlite3_prepare_v2(self.0, c"SELECT 1".as_ptr(), -1, &mut statement, ptr::null_mut())
+        };
+        assert!(code == 0 && !statement.is_null());
+        Obstruction(statement)
     }
     pub fn one(&self, sql: &str) -> Result<String> {
         let mut rows = self.query(sql)?;
@@ -118,5 +184,28 @@ impl Db {
             return Err("expected one result".into());
         }
         Ok(rows.remove(0))
+    }
+}
+
+#[cfg(test)]
+extern "C" {
+    fn sqlite3_prepare_v2(
+        db: *mut c_void,
+        sql: *const c_char,
+        len: c_int,
+        statement: *mut *mut c_void,
+        tail: *mut *const c_char,
+    ) -> c_int;
+    fn sqlite3_finalize(statement: *mut c_void) -> c_int;
+}
+#[cfg(test)]
+pub struct Obstruction(*mut c_void);
+#[cfg(test)]
+impl Drop for Obstruction {
+    fn drop(&mut self) {
+        // SAFETY: the statement belongs to this object, and keeps its connection allocated until now.
+        unsafe {
+            sqlite3_finalize(self.0);
+        }
     }
 }
