@@ -59,6 +59,10 @@ echo '{"project":"demo","kind":"passage","title":"Main result","text":"The quote
 | `pins` | Optional links to other records in the same project, each exactly `rel`, `uid` and `revision` |
 | `uid`, `expected` | Both required to revise a record: its UID and the revision you read |
 
+In `body`, write exact decimal measurements and their uncertainties as strings, such as `"mass": "1.2300"` and
+`"uncertainty": "0.0010"`. A fractional JSON number may be rounded, become zero if it is very small, or lose significant
+trailing zeros.
+
 A pin must name the current revision of its target. Its `rel` is one of:
 
 - `context`: any record to any record.

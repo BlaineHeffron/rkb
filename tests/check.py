@@ -504,6 +504,11 @@ with tempfile.TemporaryDirectory() as tmp:
     assert {x["uid"] for x in ask("search", project="demo", phrase="chained sentence")} == {
         x["uid"] for x in (source, located, stated, checked)}
 
+    # Exact decimals survive as strings.
+    exact = {"mass": "1.234567890123456789012300", "uncertainty": "0.000000000000000000001200"}
+    measured = put("exact", kind="note", body=exact, **basic)
+    assert ask("show", uid=measured["uid"])[0]["body"] == exact
+
     # Revise, replay an earlier request, then recover from a stale revision and a stale pin.
     conflict = "CONFLICT: stale revision, imported record or unknown id"
     bad_pin = "invalid or stale pin"
@@ -589,15 +594,21 @@ with tempfile.TemporaryDirectory() as tmp:
                  *(odd_body.replace('"ODD"', x) for x in ("NaN", "-Infinity", "1e999", '"\\ud800"',
                                                           '{"\\udc00": 1}', '{"a": 1, "\\u0061": 2}', '"\udcff"')),
                  *(json.dumps(dict(whole_call, params=dict(params, _meta={"x": x}))) for x in (float("inf"), "\ud800")),
-                 json.dumps(dict(whole_call, id="\ud800")), json.dumps(dict(whole_call, id=float("nan"))),
                  " " * 8_388_608 + json.dumps(whole_call), "x" * 17_000_000 + json.dumps(whole_call),
                  json.dumps(whole_call).replace('"kind"', '"kind": "work", "kind"'),
                  json.dumps(whole_call).replace('"kind"', '"\\u006bind": "work", "kind"'),
                  json.dumps(whole_call).replace('"request_id"', '"request_id": "a", "request_id"'),
-                 json.dumps([whole_call]), *(json.dumps(dict(whole_call, id=i)) for i in (None, True, [1], {}))):
+                 json.dumps([whole_call])):
         send(text)
         r = json.loads(server.stdout.readline())
         assert r["id"] in (None, 1) and r["error"]["code"] == -32602, text[:500]
+    # A usable request ID is returned with the refusal, in its own type. Any other becomes null.
+    for i, echoed in ((7, 7), ("\u6e2c-\U0001f9ea", "\u6e2c-\U0001f9ea"), (None, None), (True, None), (1.5, None),
+                      ([1], None), ({}, None), ("\ud800", None), (float("nan"), None)):
+        for odd in ("NaN", '"\\ud800"', '"valid"') if echoed is None else ("NaN", '"\\ud800"'):
+            send(json.dumps(dict(json.loads(odd_body), id=i)).replace('"ODD"', odd))
+            r = json.loads(server.stdout.readline())
+            assert type(r["id"]) is type(echoed) and r["id"] == echoed and r["error"]["code"] == -32602, (i, odd)
     send(json.dumps({k: v for k, v in whole_call.items() if k != "id"}))
     for method in ("rkb_write", "rkb/write", "tools/write", "write"):
         send(json.dumps(dict(whole_call, method=method)))
@@ -677,12 +688,14 @@ with tempfile.TemporaryDirectory() as tmp:
         assert serve(*opted, home=locked)[0] == 0
         assert (locked / "store.db-wal").stat().st_size and (locked / "store.db-shm").stat().st_size
         content = list(db.iterdump())
-        for p in locked.iterdir():
-            p.chmod(0o400)
-        code, replies = serve(*scoped, calls=[("show", dict(uid=logged))], home=locked)
-        assert code == 0 and "only in the locked log" in replies[1]["result"]["content"][0]["text"]
-        assert serve(*opted, home=locked) == (1, [])
-        assert list(db.iterdump()) == content
+        # First only the log is read-only, then every file.
+        for sealed_files in ([locked / "store.db-wal"], list(locked.iterdir())):
+            for p in sealed_files:
+                p.chmod(0o400)
+            code, replies = serve(*scoped, calls=[("show", dict(uid=logged))], home=locked)
+            assert code == 0 and "only in the locked log" in replies[1]["result"]["content"][0]["text"]
+            assert serve(*opted, home=locked) == (1, [])
+            assert list(db.iterdump()) == content
         db.close()
     assert dump() == state
     print("PASS opt-in writes: evidence chain, retries, conflicts, isolation, refusals, races and start checks")

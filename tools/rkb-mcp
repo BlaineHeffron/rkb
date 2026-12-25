@@ -44,7 +44,9 @@ RECORD = {
         "title": {"type": "string", "minLength": 1},
         "text": {"type": "string", "minLength": 1},
         "body": {"type": "object", "description": "Structured details. A passage needs locator, as text. "
-                                                  "A check needs outcome: pass, fail or cannot_assess."},
+                                                  "A check needs outcome: pass, fail or cannot_assess. Give exact "
+                                                  "decimal measurements and uncertainties as strings, because "
+                                                  "fractional numbers may be rounded."},
         "pins": {"type": "array", "items": PIN,
                  "description": "Links to current revisions. A passage quotes one work, a claim has at least one "
                                 "basis (work, passage or claim), a check checks one claim, passage or work."},
@@ -230,12 +232,14 @@ for line in lines() if WRITABLE else sys.stdin.buffer:
         if "id" not in data:
             continue
         if WRITABLE:
-            json.dumps(data, ensure_ascii=False, allow_nan=False).encode()  # NaN or a lone surrogate is a ValueError
             if type(data["id"]) not in (str, int):
                 raise ValueError
+            str(data["id"]).encode()  # a lone surrogate is a ValueError, as is NaN below
         reply["id"] = data["id"]
-        if WRITABLE and set(data).difference(("jsonrpc", "id", "method", "params")):
-            raise ValueError
+        if WRITABLE:
+            json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
+            if set(data).difference(("jsonrpc", "id", "method", "params")):
+                raise ValueError
         reply["result"] = request(data["method"], data.get("params", {}))
     except NotImplementedError:
         reply["error"] = {"code": -32601, "message": "Unknown method"}
