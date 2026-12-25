@@ -1,11 +1,13 @@
 //! RKB commands for any caller. Nothing here reads arguments, environment or standard streams, prints, or exits.
 //! Each command runs on its own connection, which is closed and checked before the result is returned.
 mod db;
+mod service;
 #[cfg(test)]
 mod tests;
 
 use db::{literal as q, Db};
 pub use db::{Error, Result};
+pub use service::{Policy, Service};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::{
     fs,
@@ -95,6 +97,9 @@ pub fn create(dir: &Path) -> Result<()> {
     Db::open(&locate(dir)?, false, true)?.end()
 }
 
+/// What follows `store.db` in the names of the store's files.
+const SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
+
 fn locate(dir: &Path) -> Result<PathBuf> {
     // Rebuilding from components drops a trailing slash, which would follow a link.
     if dir.components().collect::<PathBuf>().is_symlink() {
@@ -105,7 +110,7 @@ fn locate(dir: &Path) -> Result<PathBuf> {
         .canonicalize()
         .map_err(|_| "cannot open store")?
         .join("store.db");
-    for suffix in ["", "-wal", "-shm", "-journal"] {
+    for suffix in SUFFIXES {
         let mut path = file.clone().into_os_string();
         path.push(suffix);
         if let Ok(m) = fs::symlink_metadata(path) {
@@ -148,6 +153,14 @@ fn known(db: &Db, scope: Option<&str>) -> Result<()> {
         if db.one(&found)? != "1" {
             return Err("unknown project".into());
         }
+    }
+    Ok(())
+}
+
+fn valid_request(request: &str, scoped: bool) -> Result<()> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"._:-".contains(&b);
+    if request.is_empty() || request.len() > 128 || (scoped && !request.bytes().all(plain)) {
+        return Err("invalid request id".into());
     }
     Ok(())
 }
@@ -298,6 +311,9 @@ fn add(db: &Db, key: &Key, scope: Option<&str>, input: &str) -> Result<Receipt> 
     // Read before COMMIT, so that no later failure can hide a stored write.
     key.receipt(db)
 }
+fn commit(db: &Db) -> Result<()> {
+    db.query("COMMIT").map(drop)
+}
 /// Ends the connection. An outcome counts only if that is confirmed.
 fn finish(db: Db, outcome: Outcome) -> Outcome {
     match db.end() {
@@ -343,19 +359,12 @@ impl Session {
 
     /// Checks a request ID, so that a caller can refuse it before reading the input.
     pub fn check_request(&self, request: &str) -> Result<()> {
-        let plain = |b: u8| b.is_ascii_alphanumeric() || b"._:-".contains(&b);
-        if request.is_empty()
-            || request.len() > 128
-            || (self.scope.is_some() && !request.bytes().all(plain))
-        {
-            return Err("invalid request id".into());
-        }
-        Ok(())
+        valid_request(request, self.scope.is_some())
     }
 
     /// Stores one JSON record, or returns the result it already has under this request ID.
     pub fn write(self, request: &str, input: &str) -> Outcome {
-        self.write_with(request, input, |db| db.query("COMMIT").map(drop))
+        self.write_with(request, input, commit)
     }
 
     // Tests pass another `commit` to reach failures that a healthy disk does not produce.
@@ -363,6 +372,17 @@ impl Session {
         self,
         request: &str,
         input: &str,
+        commit: impl FnOnce(&Db) -> Result<()>,
+    ) -> Outcome {
+        self.write_if(request, input, || Ok(()), commit)
+    }
+
+    /// Asks `allow` once only COMMIT is left to do. If it refuses, the write is rolled back.
+    fn write_if(
+        self,
+        request: &str,
+        input: &str,
+        allow: impl FnOnce() -> Result<()>,
         commit: impl FnOnce(&Db) -> Result<()>,
     ) -> Outcome {
         // Nothing is built from the request until it has passed.
@@ -387,6 +407,9 @@ impl Session {
             Ok(receipt) => receipt,
             Err(outcome) => return finish(db, outcome),
         };
+        if let Err(e) = allow() {
+            return finish(db, Outcome::Rejected(e));
+        }
         match commit(&db) {
             Ok(()) if db.idle() => finish(db, Outcome::Committed(receipt)),
             Ok(()) => finish(db, Outcome::Unknown("transaction still open after commit".into())),
