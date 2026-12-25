@@ -191,17 +191,18 @@ source, a passage in it, a claim and a check:
 Anything the agent reads may try to instruct it, and with this option it can act on that by writing permanent records.
 Allow it only for a project where you would accept that, and review what it adds.
 
-## Prototype: a write queue
+## Prototype: a local queue
 
-`rkb-queue` is an experiment for local agents that write at the same time. One foreground process takes their writes over
-a Unix socket and stores them one after another, by the same rules as `rkb write`. It is not ready for real records,
-and nothing else here uses it: `rkb` and `rkb-mcp` still open the store themselves.
+`rkb-queue` is an experiment for local agents that work at the same time. One foreground process takes their reads and
+writes over a Unix socket and runs them one after another, by the same rules as `rkb --project`. It is not ready for
+real records. `rkb` never uses it, and `rkb-mcp` does only [when told to](#connect-an-agent-to-the-queue).
 
 ```sh
-rkb-queue --store /path/to/store --socket-dir /path/to/new-dir --peer-uid "$(id -u)" --write SLUG
+rkb-queue --store /path/to/store --socket-dir /path/to/new-dir --peer-uid "$(id -u)" --write SLUG --read OTHER
 ```
 
-Repeat `--write` for up to eight existing projects. All others are refused. `--peer-uid` names the only user that may
+`--write` allows reads and writes in one existing project, and `--read` only reads. Repeat them for up to eight different
+projects in all. All others are refused. `--peer-uid` names the only user that may
 connect, and must be the one running the service. That user must own the store directory, with mode `0700`, and the
 parent of the socket directory, which others may not write to. Keep every directory above both of them stable and under
 the control of people you trust, because only the store and that parent are checked. The service creates the socket
@@ -211,7 +212,7 @@ directory, with `queue.sock` in it. A second service on the same store is refuse
 
 | Command | Effect |
 | --- | --- |
-| `open SLUG` | Accepts writes. Refused until earlier work has drained |
+| `open SLUG` | Accepts what the project allows. Refused until earlier work has drained |
 | `hold SLUG` | Withdraws permission at once. Answers `draining SLUG N`, or `drained SLUG` once nothing is left. Repeat it to ask again |
 | `stop`, or end of input | Ends every request that is not yet decided. A commit that has begun is completed and its receipt still sent. Then removes the socket |
 
@@ -219,7 +220,7 @@ If the socket or its directory was replaced, the service leaves everything there
 cleaned up. After a kill or crash, including Ctrl-C, the socket directory remains and the next start is refused. Check that no
 service is running, then remove the directory.
 
-**Protocol.** One connection carries one write. Every line ends with a newline and separates its fields with tabs.
+**Protocol.** One connection carries one request, here a write. Every line ends with a newline and separates its fields with tabs.
 `LENGTH` is the size in bytes of the record, which has no terminator of its own:
 
 ```text
@@ -228,6 +229,21 @@ service: go
 client:  the record, as for --allow-write, and nothing after it
 service: STATUS  DETAIL, then closes the connection
 ```
+
+A read has its own header, and its result has a line of its own. `ACCESS` is `read`, or `write` to be refused unless
+the project may be written:
+
+```text
+client:  rkb-read/1  ACCESS  SLUG  LENGTH
+service: go
+client:  the query, of at most 4096 bytes, and nothing after it
+service: rows  SIZE, then exactly SIZE bytes: what `rkb` would print. Then closes the connection
+```
+
+A query is one of these, with every argument given and a NUL byte between them: `projects`,
+`search PROJECT PHRASE KIND|- LIMIT OFFSET`, `list PROJECT KIND|- LIMIT OFFSET`, `show UID` or `links UID LIMIT OFFSET`.
+It sees only the project in the header. With `ACCESS` `write`, `projects` also proves that a write could start. In place
+of `rows`, the service may answer `refused` or `not_run`, on one line as below.
 
 | Status | Meaning |
 | --- | --- |
@@ -242,17 +258,20 @@ service: STATUS  DETAIL, then closes the connection
   service notices before it decides to commit. Extra bytes that arrive together with the record are always noticed.
   Later ones are looked for while the request waits and once more just before that decision. After it, a disconnect
   cannot undo the commit. The client cannot tell which came first, so the outcome is unknown to it.
-- Limits: 16 connections that have not been admitted, and 8 admitted requests per project with one record of at most
-  1 MiB each. When either is full, a new one gets `not_run busy` without waiting.
+- Limits: 16 connections that have not been admitted, and 8 admitted requests per project, each with one record of
+  at most 1 MiB or one result of at most 2 MiB. A larger result is refused, so ask for fewer rows. When either is full, a new one gets `not_run busy` without waiting.
 - Time limits run from the moment the service accepts the connection: 2 seconds for the header, and 10 for the decision
-  to commit. The record has 2 seconds from `go`. A late request gets `not_run` when the service next checks it. SQLite
+  to commit or to release a result. The record or query has 2 seconds from `go`, and the client 1 second to take the
+  whole reply. A late request gets `not_run` when the service next checks it. SQLite
   itself is not interrupted, so that check can come later than the limit.
-- Projects take turns. Within one, records are written in the order in which they were queued, which is after each has
+- Projects take turns. Within one, requests run in the order in which they were queued, which is after each has
   arrived in full. That can differ from the order of connecting.
 - A hold hides results that are not yet released: a write that was already committing becomes `unknown`, without its
   receipt. **A receipt is released at one moment, when the service decides the reply under its lock, just before sending
   it.** A hold after that moment does not take it back. After `drained` the service sends nothing more for the project,
   but bytes that the operating system already holds may still reach the client.
+- A result is released at the same kind of moment, and only if the read could still start then. After a hold, a stop or
+  the time limit it is `not_run`, without its rows.
 - A stop differs from a hold: it ends requests that are not yet decided, but does not withdraw the receipt of a commit.
 - If the state of the store is in doubt, or its directory was replaced, the service halts and answers `not_run` to every
   later request. Stop it, run `rkb doctor`, and start it again.
@@ -262,11 +281,38 @@ To test it, build first, then use only synthetic data as these do:
 ```sh
 cargo test --lib --locked --offline
 python3 -I -B tests/queue_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
+python3 -I -B tests/adapter_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
 ```
 
-**What it does not do.** Every process of the same user is trusted. Any of them can write to every open project, fill the
-queue, or bypass the service by opening the store directly. The limits and holds bind only clients that use the
-socket. A stalled disk cannot be interrupted, so a reply, a drain or a stop may then wait without limit.
+### Connect an agent to the queue
+
+Start `rkb-queue`, open the project, and then start the server with exactly these arguments. Leave out `--allow-write`
+for an agent that should only read:
+
+```json
+"args": ["--socket", "/path/to/new-dir/queue.sock", "--project", "SLUG", "--allow-write"]
+```
+
+The tools, their answers and the `rkb/project-scope` value are the same as without `--socket`, and a launcher should
+check that value in the same way. Writes need both `--write SLUG` at the service and `--allow-write` here. Request IDs are
+shared with `rkb-mcp --project SLUG --allow-write`, so a write can be retried through either. `RKB_HOME` is not used.
+
+- **Start.** The server exits with status 1, before answering anything, if the service is not running, speaks another
+  protocol, or does not allow this access, and also while the project is held.
+- **Afterwards** each call makes one new connection and is tried once, for at most 15 seconds. If the project is held or
+  the service is gone, a read answers `Local query failed.` and a write says that its outcome is unknown. The server
+  keeps running, and works again once the service is back at the same path and the project is open. Then send the same
+  `request_id` and `record` again.
+- **No fallback.** With `--socket` the server never opens the store or runs `rkb`, whatever fails.
+- **Checks.** The socket directory must be a real directory with no access for others. It, the socket and the process that
+  listens must belong to the user running the server. An incomplete, malformed or unexpected answer counts as a failure,
+  and its content is not shown to the agent.
+
+**What it does not do.** Every process of the same user is trusted. Any of them can read and write every open project
+within what the service allows, pose as the service, fill the queue, or bypass it by opening the store directly. The
+project scope of one server keeps its own client to one project. It does not isolate agents of the same user. The limits
+and holds bind only clients that use the socket. A stalled disk cannot be interrupted, so a reply, a drain or a stop may
+then wait without limit.
 
 ## Safety and limits
 

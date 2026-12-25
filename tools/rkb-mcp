@@ -4,16 +4,24 @@
 Without arguments it serves the entire store, so only run it for a client trusted with all of it.
 With --project SLUG it serves that existing project alone, or exits before answering anything.
 With --project SLUG --allow-write it can also add and revise records in that project.
+With --socket PATH before --project it does the same through a running rkb-queue, and never opens a store or runs rkb.
 """
 import json
 import os
 from pathlib import Path
 import re
+import socket
+import stat
+import struct
 import subprocess
 import sys
+import time
 
 BIN = Path(__file__).resolve().with_name("rkb")
 SCOPE = []
+ENDPOINT = None  # the socket of rkb-queue, if that is to be used instead of BIN
+DEADLINE = 15  # seconds for one request to rkb-queue, which itself decides within 10
+RESULT = 2_097_152  # bytes in the longest result of rkb-queue
 FIELDS = {
     "project": {"type": "string", "minLength": 1, "maxLength": 100},
     "phrase": {"type": "string", "minLength": 1, "maxLength": 500},
@@ -129,7 +137,154 @@ def arguments(params):
     return argv
 
 
+def connect(until):
+    """Connect to rkb-queue, if the socket, its directory and the process behind it belong to this user alone."""
+    def look():
+        folder, found = os.lstat(os.path.dirname(ENDPOINT)), os.lstat(ENDPOINT)
+        if (not stat.S_ISDIR(folder.st_mode) or stat.S_IMODE(folder.st_mode) & 0o077
+                or not stat.S_ISSOCK(found.st_mode) or {folder.st_uid, found.st_uid} != {os.geteuid()}):
+            raise OSError
+        return folder.st_dev, folder.st_ino, found.st_dev, found.st_ino
+
+    before = look()
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(until - time.monotonic())
+        s.connect(ENDPOINT)
+        _, uid, _ = struct.unpack("=iII", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if uid != os.geteuid() or look() != before:
+            raise OSError
+        return s
+    except BaseException:
+        s.close()
+        raise
+
+
+def ask(header, body):
+    """Send one request, once. Gives the status, the detail and what follows, or fails unless the reply is whole."""
+    until = time.monotonic() + DEADLINE
+    reply = bytearray()
+    with connect(until) as s:
+        def wait():
+            left = until - time.monotonic()
+            if left <= 0:
+                raise TimeoutError
+            s.settimeout(left)
+
+        def more():
+            wait()
+            chunk = s.recv(65536)
+            wait()  # even the end must be in time
+            reply.extend(chunk)
+            end = reply.find(b"\n")
+            if (len(reply) if end < 0 else end) >= 1024 or (end >= 0 and len(reply) - end - 1 > RESULT):
+                raise OSError
+            return chunk
+
+        wait()
+        s.sendall(header.encode())
+        while b"\n" not in reply and more():
+            pass
+        ready = reply == b"go\n"
+        if ready:
+            reply.clear()
+            wait()
+            s.sendall(body)
+        while more():
+            pass
+    line, end, rest = bytes(reply).partition(b"\n")
+    status, _, detail = line.decode().partition("\t")
+    # Without "go" the service never had the request, so it can only have refused it.
+    if not end or (not ready and status not in ("refused", "not_run")):
+        raise OSError
+    return status, detail, rest
+
+
+class Repeated(dict):
+    """A JSON object with a repeated name. Only what people stored inside a record may be one."""
+
+
+def parse(text):
+    def pairs(items):
+        values = dict(items)
+        return values if len(values) == len(items) else Repeated(values)
+
+    def constant(_):
+        raise ValueError
+
+    # Python refuses to convert very long integers, which a record may hold. No field of RKB's own is one, so there
+    # they become a value that no field accepts.
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant,
+                      parse_int=lambda n: int(n) if len(n) < 20 else ...)
+
+
+FOUND = dict(uid=str, revision=int, kind=str, origin=str, title=str, snippet=str)
+ROWS = {  # the fields of each result of rkb-queue, and their types
+    "projects": dict(project=str, title=str),
+    "search": FOUND,
+    "list": FOUND,
+    "show": dict(project=str, uid=str, revision=int, kind=str, origin=str, title=str, text=str, body=dict,
+                 created=str, document=(str, type(None))),
+    "links": dict(direction=str, relation=str, detail=dict, uid=str, kind=str, title=str, revision=int,
+                  own_revision=int, stale=int),
+}
+
+
+def rows(argv):
+    """Run a query in rkb-queue. Any doubt about the result is a failure."""
+    access = "read"
+    if argv[0] == "--allow-write":
+        access, argv = "write", argv[1:]
+    fields, same, most = ROWS[argv[0]], {}, 1
+    if argv[0] == "projects":
+        same = {"project": SCOPE[1]}
+        if access == "write":
+            fields, same = dict(fields, access=str), dict(same, access="write")
+    elif argv[0] == "show":
+        same = {"project": SCOPE[1], "uid": argv[1]}
+    else:
+        most = int(argv[-2])
+    body = "\0".join(argv).encode()
+    try:
+        status, detail, rest = ask(f"rkb-read/1\t{access}\t{SCOPE[1]}\t{len(body)}\n", body)
+        text = rest.decode()
+        if status != "rows" or detail != str(len(rest)):
+            raise ValueError
+        found = parse(text)
+        if type(found) is not list or len(found) > most:
+            raise ValueError
+        for row in found:
+            if (type(row) is not dict or set(row) != set(fields)
+                    or not all(isinstance(row[k], t) and type(row[k]) is not bool for k, t in fields.items())
+                    or any(row[k] != v for k, v in same.items())
+                    or any(row[k] < 1 for k in ("revision", "own_revision") if k in row)):
+                raise ValueError
+    except (ValueError, RecursionError):
+        raise OSError from None
+    return text
+
+
+def store(values, data):
+    """Write through rkb-queue. Gives the receipt, or None and why the write was refused. Any doubt is a failure."""
+    status, detail, rest = ask(f"rkb-queue/1\twrite\t{SCOPE[1]}\t{values['request_id']}\t{len(data)}\n", data)
+    if rest:
+        raise ValueError
+    if status == "refused":
+        return None, detail
+    receipt, record = parse(detail), values["record"]
+    if status not in ("committed", "replayed") or type(receipt) is not dict or set(receipt) != {"uid", "revision"}:
+        raise ValueError
+    uid, revision = receipt["uid"], receipt["revision"]
+    if type(uid) is not str or type(revision) is not int or revision != record.get("expected", 0) + 1:
+        raise ValueError
+    if uid != record["uid"] if "uid" in record else not re.fullmatch(FIELDS["uid"]["pattern"], uid):
+        raise ValueError
+    return f"[{detail}]\n", None
+
+
 def query(argv):
+    if ENDPOINT:
+        return rows(argv)
     cmd = subprocess.run([str(BIN), *SCOPE, *argv], stdin=subprocess.DEVNULL, capture_output=True,
                          timeout=10, check=True)
     return cmd.stdout.decode()
@@ -142,12 +297,16 @@ def write(values):
     if len(data) > LIMIT:
         raise ValueError
     try:
-        cmd = subprocess.run([str(BIN), *SCOPE, "--allow-write", "write", values["request_id"]], input=data,
-                             capture_output=True, timeout=10)
-        if cmd.returncode == 0:
-            return {"content": [{"type": "text", "text": cmd.stdout.decode()}]}
-        text = cmd.stderr.decode().strip().removeprefix("rkb: ")
-    except (OSError, subprocess.SubprocessError, ValueError):
+        if ENDPOINT:
+            receipt, text = store(values, data)
+        else:
+            cmd = subprocess.run([str(BIN), *SCOPE, "--allow-write", "write", values["request_id"]], input=data,
+                                 capture_output=True, timeout=10)
+            receipt = cmd.stdout.decode() if cmd.returncode == 0 else None
+            text = cmd.stderr.decode().strip().removeprefix("rkb: ") if receipt is None else ""
+        if receipt is not None:
+            return {"content": [{"type": "text", "text": receipt}]}
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
         text = ""
     if text not in REFUSED:
         text = "Local write failed or its outcome is unknown. Retry with the same request_id and record."
@@ -172,9 +331,13 @@ def unique(pairs):
 
 
 def restrict(slug, write):
-    """Limit every query to one project, once the CLI proves that it enforces the limit and allows any writes."""
+    """Limit every query to one project, once the CLI or rkb-queue proves that it enforces the limit and allows any
+    writes."""
     global WRITABLE
-    if not os.path.isabs(os.environ.get("RKB_HOME", "")):
+    if ENDPOINT:
+        if any(c < " " for c in slug):  # it goes into a line of tab-separated fields
+            raise ValueError
+    elif not os.path.isabs(os.environ.get("RKB_HOME", "")):
         raise ValueError
     SCOPE[:] = ["--project", slug]
     if [row["project"] for row in json.loads(query(["projects"]))] != [slug]:
@@ -215,15 +378,22 @@ def request(method, params):
         return {"isError": True, "content": [{"type": "text", "text": "Local query failed."}]}
 
 
-if len(sys.argv) > 1:
-    if len(sys.argv) < 3 or sys.argv[1] != "--project" or sys.argv[3:] not in ([], ["--allow-write"]):
-        sys.exit("rkb-mcp: expected no arguments or --project SLUG [--allow-write]")
+args = sys.argv[1:]
+usage = "rkb-mcp: expected no arguments or --project SLUG [--allow-write]"
+if args[:1] == ["--socket"]:
+    usage = "rkb-mcp: expected --socket PATH --project SLUG [--allow-write], with an absolute PATH"
+    if len(args) < 4 or not os.path.isabs(args[1]):
+        sys.exit(usage)
+    ENDPOINT, args = args[1], args[2:]
+if args:
+    if len(args) < 2 or args[0] != "--project" or args[2:] not in ([], ["--allow-write"]):
+        sys.exit(usage)
     try:
-        restrict(sys.argv[2], len(sys.argv) == 4)
+        restrict(args[1], len(args) == 3)
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
         sys.exit("rkb-mcp: project scope unavailable")
 
-for line in lines() if WRITABLE else sys.stdin.buffer:
+for line in lines() if WRITABLE or ENDPOINT else sys.stdin.buffer:
     reply = {"jsonrpc": "2.0", "id": None}
     try:
         data = json.loads(line.decode(), object_pairs_hook=unique if WRITABLE else None)

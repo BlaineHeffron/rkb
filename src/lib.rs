@@ -428,6 +428,12 @@ impl Session {
         rows
     }
 
+    /// The same, but fails instead of collecting more than `most` bytes, counting one extra for each row.
+    fn read_within(mut self, query: Query, most: usize) -> Result<Vec<String>> {
+        self.db.limit(most);
+        self.read(query)
+    }
+
     // May leave a transaction open.
     fn rows(&self, query: Query) -> Result<Vec<String>> {
         let db = &self.db;

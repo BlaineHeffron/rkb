@@ -1,4 +1,4 @@
-//! Runs the prototype write queue in the foreground, controlled by lines on standard input.
+//! Runs the prototype queue in the foreground, controlled by lines on standard input.
 use rkb::{Policy, Result, Service};
 use std::{
     env,
@@ -7,7 +7,7 @@ use std::{
     process,
 };
 
-const HELP: &str = "rkb-queue --store DIR --socket-dir DIR --peer-uid UID --write SLUG [--write SLUG]...
+const HELP: &str = "rkb-queue --store DIR --socket-dir DIR --peer-uid UID [--write SLUG]... [--read SLUG]...
 commands on standard input: open SLUG | hold SLUG | stop";
 
 fn say(line: &str) {
@@ -25,7 +25,8 @@ fn obey(service: &Service, line: &str) -> Result<String> {
     }
 }
 fn run() -> Result<()> {
-    let (mut store, mut socket_dir, mut peer, mut projects) = (None, None, None, Vec::new());
+    let (mut store, mut socket_dir, mut peer) = (None, None, None);
+    let (mut projects, mut read_only) = (Vec::new(), Vec::new());
     let mut args = env::args_os().skip(1);
     while let Some(option) = args.next() {
         let value = args.next().ok_or(HELP)?;
@@ -36,18 +37,21 @@ fn run() -> Result<()> {
                 let uid = value.to_str().and_then(|v| v.parse::<u32>().ok());
                 peer = Some(uid.ok_or("invalid user id")?);
             }
-            Some("--write") => {
-                projects.push(value.into_string().map_err(|_| "arguments must be UTF-8")?)
+            Some(access @ ("--write" | "--read")) => {
+                let list = if access == "--write" { &mut projects } else { &mut read_only };
+                list.push(value.into_string().map_err(|_| "arguments must be UTF-8")?)
             }
             _ => return Err(HELP.into()),
         }
     }
-    let service = Service::start(&Policy {
-        store: &store.ok_or(HELP)?,
-        socket_dir: &socket_dir.ok_or(HELP)?,
+    let (store, socket_dir) = (store.ok_or(HELP)?, socket_dir.ok_or(HELP)?);
+    let policy = Policy {
+        store: &store,
+        socket_dir: &socket_dir,
         peer: peer.ok_or(HELP)?,
         projects: &projects,
-    })?;
+    };
+    let service = Service::start_with(&policy, &read_only)?;
     say("ready, every project is held");
     for line in io::stdin().lines() {
         match line.as_deref() {

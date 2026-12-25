@@ -838,3 +838,268 @@ fn even_the_last_byte_must_be_in_time() {
     t.drained();
     assert_eq!(t.titles(), before);
 }
+
+/// Starts again, with "demo" open to reads and writes and "other" to reads only, both held.
+fn restart_with_reader(t: &mut Fixture) {
+    t.stop().unwrap();
+    let policy = Policy {
+        store: &t.store(),
+        socket_dir: &t.root.join("run"),
+        peer: me(),
+        projects: &t.projects[..1],
+    };
+    let steps = Box::new(t.script.clone());
+    let service = Service::launch_with(&policy, &t.projects[1..], t.limits, steps).unwrap();
+    t.service = Some(service);
+}
+/// Sends a query, up to its end.
+fn query(t: &Fixture, access: &str, slug: &str, args: &[&str]) -> Client {
+    let body = args.join("\0");
+    let header = format!("rkb-read/1\t{access}\t{slug}\t{}\n", body.len());
+    let (mut client, answer) = t.header(&header);
+    assert_eq!(answer, "go");
+    client.send(body.as_bytes());
+    client
+}
+/// The line that answers, and everything after it until the connection closes.
+fn answer(mut client: Client) -> (String, String) {
+    let line = client.line();
+    let mut rest = String::new();
+    client.0.read_to_string(&mut rest).unwrap();
+    (line, rest)
+}
+fn rows(t: &Fixture, slug: &str, args: &[&str]) -> String {
+    let (line, rest) = answer(query(t, "read", slug, args));
+    assert_eq!(line, format!("rows\t{}", rest.len()));
+    rest
+}
+fn denied(client: Client, line: &str) {
+    assert_eq!(answer(client), (line.to_string(), String::new()));
+}
+
+#[test]
+fn reads_match_the_core_within_one_project() {
+    let t = Fixture::new("read", SLOW);
+    let first = t.ask("demo", "first", &note("first", ""));
+    let first = uid(stored(&first).1);
+    let pin = format!(r#","pins":[{{"rel":"context","uid":"{first}","revision":1}}]"#);
+    assert_eq!(stored(&t.ask("demo", "second", &note("second", &pin))).0, "committed");
+    let foreign = t.ask("other", "foreign", &note("foreign", ""));
+    let foreign = uid(stored(&foreign).1);
+    let before = t.titles();
+
+    let page = || Page { limit: 10, offset: 0 };
+    let direct = |query: Query| {
+        let session = Session::open(&t.store(), Some("demo"), false).unwrap();
+        format!("[{}]\n", session.read(query).unwrap().join(","))
+    };
+    let search = Query::Search { project: "demo", phrase: "synthetic", kind: None, page: page() };
+    for (args, same) in [
+        (vec!["projects"], Query::Projects),
+        (vec!["search", "demo", "synthetic", "-", "10", "0"], search),
+        (vec!["list", "demo", "note", "10", "0"],
+         Query::List { project: "demo", kind: Some("note"), page: page() }),
+        (vec!["show", first], Query::Show { uid: first, revision: None }),
+        (vec!["links", first, "10", "0"], Query::Links { uid: first, page: page() }),
+    ] {
+        let found = rows(&t, "demo", &args);
+        assert_eq!(found, direct(same));
+        assert!(found != "[]\n" && !found.contains("foreign"), "{found}");
+    }
+    // Another project's records look like missing ones.
+    for args in [
+        vec!["show", foreign],
+        vec!["links", foreign, "10", "0"],
+        vec!["search", "other", "synthetic", "-", "10", "0"],
+        vec!["list", "other", "-", "10", "0"],
+    ] {
+        assert_eq!(rows(&t, "demo", &args), "[]\n");
+    }
+    // Only a client that asks as a writer is told that it may write.
+    assert_eq!(rows(&t, "demo", &["projects"]), "[{\"project\":\"demo\",\"title\":\"demo\"}]\n");
+    let writer = answer(query(&t, "write", "demo", &["projects"])).1;
+    assert_eq!(writer, "[{\"project\":\"demo\",\"title\":\"demo\",\"access\":\"write\"}]\n");
+
+    let range = "refused\tquery length is out of range";
+    for (line, refusal) in [
+        ("rkb-read/2\tread\tdemo\t8\n", "refused\tunsupported protocol version"),
+        ("rkb-read/1\tread\tdemo\n", "refused\tinvalid request"),
+        ("rkb-read/1\tread\tdemo\tr\t8\n", "refused\tinvalid request"),
+        ("rkb-read/1\tsql\tdemo\t8\n", "refused\tinvalid request"),
+        ("rkb-read/1\tread\tdemo\t0\n", range),
+        ("rkb-read/1\tread\tdemo\t4097\n", range),
+        ("rkb-read/1\tread\tabsent\t8\n", "refused\tproject is not readable"),
+    ] {
+        assert_eq!(t.header(line).1, refusal, "{line:?}");
+    }
+    let invalid = "refused\tinvalid query";
+    for (args, refusal) in [
+        (vec!["stats"], invalid),
+        (vec!["doctor"], invalid),
+        (vec!["history", first], invalid),
+        (vec!["show"], invalid),
+        (vec!["show", first, "1"], invalid),
+        (vec!["SELECT 1"], invalid),
+        (vec!["links", first, "x", "0"], "refused\tinvalid integer"),
+        (vec!["links", first, "0", "0"], "refused\tnumber out of range"),
+        (vec!["search", "demo", " ", "-", "10", "0"], "refused\tempty phrase"),
+    ] {
+        denied(query(&t, "read", "demo", &args), refusal);
+    }
+    assert_eq!(t.titles(), before);
+}
+
+#[test]
+fn read_only_projects_refuse_writes() {
+    let mut t = Fixture::new("grant", SLOW);
+    restart_with_reader(&mut t);
+    let probe = "rkb-read/1\tread\tother\t8\n";
+    assert_eq!(t.header(probe).1, HOLD);
+    t.open();
+    let before = t.titles();
+    let refusal = "refused\tproject is not writable";
+    assert_eq!(t.header(&header("other", "r", 9)).1, refusal);
+    assert_eq!(t.header(&probe.replace("\tread", "\twrite")).1, refusal);
+    assert_eq!(rows(&t, "other", &["projects"]), "[{\"project\":\"other\",\"title\":\"other\"}]\n");
+    assert_eq!(t.titles(), before);
+    assert_eq!(stored(&t.ask("demo", "r", &note("r", ""))).0, "committed");
+    t.stop().unwrap();
+
+    let launch = |writers: Vec<&str>, readers: Vec<&str>| {
+        let own = |slugs: Vec<&str>| slugs.into_iter().map(String::from).collect::<Vec<_>>();
+        let policy = Policy {
+            store: &t.store(),
+            socket_dir: &t.root.join("new"),
+            peer: me(),
+            projects: &own(writers),
+        };
+        Service::start_with(&policy, &own(readers))
+    };
+    let count = "name 1 to 8 different projects";
+    for (writers, readers, error) in [
+        (vec![], vec![], count),
+        (vec!["demo"], vec!["demo"], count),
+        (vec!["demo"], vec!["absent"], "unknown project"),
+    ] {
+        assert_eq!(launch(writers, readers).err().unwrap().text, error);
+    }
+    launch(vec![], vec!["demo"]).unwrap().stop().unwrap();
+}
+
+#[test]
+fn holds_deadlines_and_stops_hide_read_results() {
+    let mut t = Fixture::new("hide", SLOW);
+    let ask = |t: &Fixture| query(t, "read", "demo", &["projects"]);
+    let drain = |t: &Fixture| until("drain", || t.service().hold("demo").unwrap() == 0);
+    t.script.pause(Step::Finished);
+    let running = ask(&t);
+    t.script.reached();
+    let queued = ask(&t);
+    t.waiting(0, 1);
+    assert_eq!(t.service().hold("demo").unwrap(), 2);
+    denied(queued, HOLD);
+    t.script.go();
+    denied(running, HOLD);
+    drain(&t);
+
+    // A result released before the hold still goes out, and the project is not drained until it has.
+    t.open();
+    t.script.pause(Step::Sending);
+    let sending = ask(&t);
+    t.script.reached();
+    assert_eq!(t.service().hold("demo").unwrap(), 1);
+    assert_eq!(t.service().open("demo").unwrap_err().text, "project is still draining");
+    t.script.go();
+    assert!(answer(sending).0.starts_with("rows\t"));
+    drain(&t);
+
+    t.open();
+    t.script.pause(Step::Finished);
+    let client = ask(&t);
+    t.script.reached();
+    let service = t.service.take().unwrap();
+    let shared = service.shared.clone();
+    let stopping = thread::spawn(move || service.stop());
+    until("stop", || shared.lock().stopping);
+    t.script.go();
+    denied(client, "not_run\tservice is stopping");
+    stopping.join().unwrap().unwrap();
+
+    t.limits.total = Duration::from_secs(2);
+    t.start();
+    assert_eq!(t.header("rkb-read/1\tread\tdemo\t8\n").1, HOLD);
+    t.open();
+    t.drained();
+    t.script.pause(Step::Finished);
+    let client = ask(&t);
+    t.script.reached();
+    until("deadline", || t.state().requests.values().all(|r| Instant::now() >= r.deadline));
+    t.script.go();
+    denied(client, "not_run\tout of time");
+}
+
+#[test]
+fn large_results_arrive_whole_or_not_at_all() {
+    let t = Fixture::new("large", SLOW);
+    // As large as a record can be, and nothing in it gets shorter when it is read.
+    let start = r#"{"kind":"note","title":"escaped","text":"a"#;
+    let escapes = "\\u0001".repeat((MAX_INPUT - start.len() - 2) / 6);
+    let receipt = t.ask("demo", "escapes", &format!(r#"{start}{escapes}"}}"#));
+    let shown = rows(&t, "demo", &["show", uid(stored(&receipt).1)]);
+    assert!(shown.contains(&escapes));
+
+    let wide = "x".repeat(900_000);
+    let receipts: Vec<_> = (0..3).map(|i| t.ask("demo", &format!("{i}"), &note(&wide, ""))).collect();
+    let list = |limit| ["list", "demo", "note", limit, "0"];
+    // Titles sort "escaped" and "seed" first.
+    assert!(rows(&t, "demo", &list("4")).len() > 2 * wide.len());
+    denied(query(&t, "read", "demo", &list("5")), "refused\tresult is too large");
+
+    // A client that takes nothing cannot keep a project from draining.
+    t.script.pause(Step::Sending);
+    let mut client = query(&t, "read", "demo", &["show", uid(stored(&receipts[0]).1)]);
+    t.script.reached();
+    assert_eq!(t.service().hold("demo").unwrap(), 1);
+    t.script.go();
+    until("drain", || t.service().hold("demo").unwrap() == 0);
+    let line = client.line();
+    let promised: usize = line.strip_prefix("rows\t").unwrap().parse().unwrap();
+    let mut rest = Vec::new();
+    client.0.read_to_end(&mut rest).unwrap();
+    assert!(promised > wide.len() && rest.len() < promised);
+    t.open();
+    assert_eq!(stored(&t.ask("demo", "after", &note("after", ""))).0, "committed");
+}
+
+#[test]
+fn reads_never_use_a_replaced_store() {
+    let mut t = Fixture::new("swap", SLOW);
+    fs::rename(t.store(), t.root.join("away")).unwrap();
+    t.create();
+    denied(query(&t, "read", "demo", &["projects"]), "not_run\tstore is not safe to open");
+    assert_eq!(t.header("rkb-read/1\tread\tother\t8\n").1, "not_run\tservice halted");
+    assert_eq!(t.stop().unwrap_err().text, "service had halted, check the store");
+}
+
+#[test]
+fn reads_and_writes_share_one_queue() {
+    let t = Fixture::new("mixed", SLOW);
+    t.script.pause(Step::Committing);
+    let mut write = t.submit("demo", "fresh", &note("fresh", ""));
+    t.script.reached();
+    let list = ["list", "demo", "-", "10", "0"];
+    let mut reads = Vec::new();
+    for i in 1..MAX_ADMITTED {
+        reads.push(query(&t, "read", "demo", &list));
+        t.waiting(0, i);
+    }
+    assert_eq!(t.header("rkb-read/1\tread\tdemo\t8\n").1, "not_run\tbusy");
+    let other = query(&t, "read", "other", &["projects"]);
+    t.script.go();
+    assert_eq!(stored(&write.line()).0, "committed");
+    assert!(answer(other).0.starts_with("rows\t"));
+    // They were queued after the write, so all of them see it.
+    for read in reads {
+        assert!(answer(read).1.contains("fresh"));
+    }
+}
