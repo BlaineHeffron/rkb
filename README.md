@@ -96,10 +96,12 @@ rkb-archive restore /path/to/new-backup /path/to/new-store
 rkb --store /path/to/new-store doctor
 ```
 
-A backup can run while the store is in use. Both commands need a destination that does not exist, check the database
-and the checksum of every document it lists, and put the result in place only when complete. They refuse damaged,
-missing or linked files, and never replace anything, even an empty directory that appears during the run. Do not copy
-a live `store.db` by hand, because recent writes may still be in its journal.
+A backup can run while the store is in use, but not safely with every SQLite: unless yours is known to have the fix for
+the [WAL-reset bug](RUNBOOK.md#the-rule), make it only while nothing else has the store open. Both commands need a
+destination that does not exist, check the database and the checksum of every document it lists, and put the result in
+place only when complete. They refuse damaged, missing or linked files, and never replace anything, even an empty
+directory that appears during the run. Do not copy a live `store.db` by hand, because recent writes may still be in its
+journal.
 
 Putting the result in place uses Linux's `renameat2` with `RENAME_NOREPLACE`. This needs kernel 3.15 or newer, a C
 library that provides it, such as glibc 2.28 or newer, and support in the destination's filesystem, which some network
@@ -272,8 +274,8 @@ directory, with `queue.sock` in it. A second service on the same store is refuse
 | `stop`, or end of input | Ends every request that is not yet decided. A commit that has begun is completed and its receipt still sent. Then removes the socket |
 
 If the socket or its directory was replaced, the service leaves everything there in place and reports that it was not
-cleaned up. After a kill or crash, including Ctrl-C, the socket directory remains and the next start is refused. Check that no
-service is running, then remove the directory.
+cleaned up. After a kill or crash, including Ctrl-C, the socket directory remains and the next start is refused. Do not
+just delete it: [recover](RUNBOOK.md#recover-after-a-crash) first. The [runbook](RUNBOOK.md) has the steps for everyday use.
 
 **Protocol.** One connection carries one request, here a write. Every line ends with a newline and separates its fields with tabs.
 `LENGTH` is the size in bytes of the record, which has no terminator of its own:
@@ -329,7 +331,7 @@ of `rows`, the service may answer `refused` or `not_run`, on one line as below.
   the time limit it is `not_run`, without its rows.
 - A stop differs from a hold: it ends requests that are not yet decided, but does not withdraw the receipt of a commit.
 - If the state of the store is in doubt, or its directory was replaced, the service halts and answers `not_run` to every
-  later request. Stop it, run `rkb doctor`, and start it again.
+  later request. Stop it and follow [recovery](RUNBOOK.md#recover-after-a-crash) before you start it again.
 
 To test it, build first, then use only synthetic data as these do:
 
@@ -337,6 +339,7 @@ To test it, build first, then use only synthetic data as these do:
 cargo test --lib --locked --offline
 python3 -I -B tests/queue_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
 python3 -I -B tests/adapter_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
+python3 -I -B tests/rollout_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
 ```
 
 ### Connect an agent to the queue
@@ -350,7 +353,8 @@ for an agent that should only read:
 
 The tools, their answers and the `rkb/project-scope` value are the same as without `--socket`, and a launcher should
 check that value in the same way. Writes need both `--write SLUG` at the service and `--allow-write` here. Request IDs are
-shared with `rkb-mcp --project SLUG --allow-write`, so a write can be retried through either. `RKB_HOME` is not used.
+shared with `rkb-mcp --project SLUG --allow-write`, so a write can be retried through either, but use the
+direct one only while the queue is stopped, [as maintenance](RUNBOOK.md#the-rule). `RKB_HOME` is not used.
 
 - **Start.** The server exits with status 1, before answering anything, if the service is not running, speaks another
   protocol, or does not allow this access, and also while the project is held.
