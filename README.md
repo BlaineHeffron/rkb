@@ -25,13 +25,14 @@ that directory, readable only by you. Its parent must exist and the directory it
 ## Use
 
 ```text
-rkb [--store DIR] [--project SLUG] COMMAND
+rkb [--store DIR] [--project SLUG [--allow-write]] COMMAND
   init | projects | stats | doctor
   search PROJECT PHRASE [KIND|-] [LIMIT] [OFFSET]
   list PROJECT KIND|- [LIMIT] [OFFSET]
   show UID [REVISION] | history UID | links UID [LIMIT] [OFFSET]
   write REQUEST_ID  (one JSON object on standard input)
 --project limits any command except init, doctor and write to one existing project
+--allow-write also permits write there, without a project field; otherwise it only goes with projects
 ```
 
 Every command prints a JSON array. An unknown UID or `PROJECT` argument gives an empty array, but an unknown
@@ -72,7 +73,10 @@ those that still apply.
 
 **Retrying.** Choose a new request ID for each intended write. Sending the same ID with the same input returns the
 original result and writes nothing. The same ID with different input is refused. Input is compared byte for byte,
-ignoring only surrounding whitespace. IDs are shared by the whole store.
+ignoring only surrounding whitespace. IDs are shared by all writes made without `--project`. Writes made with
+`--project SLUG --allow-write` have separate IDs for each project, limited to 1 to 128 ASCII letters, digits, `.`, `_`,
+`:` or `-`. Switching between the two is not a safe retry, even within one project: it adds a second record. Request IDs
+appear in the system's process list, so keep them opaque and free of anything sensitive.
 
 **Stale links.** `links` shows a record's current outgoing pins and all incoming ones. `own_revision` is the pinned
 revision of the record you asked about and `revision` is that of the other record. `stale` is 1 when either has a
@@ -100,7 +104,7 @@ filesystems lack. Without it, both commands stop with an error and leave nothing
 files; a backup does. If a run is killed, a `tmp*` directory holding a partial copy may remain beside the destination.
 If `init` is interrupted, remove the new directory before trying again.
 
-## Read-only agent access
+## Agent access
 
 `rkb-mcp` is an optional MCP server over standard input and output. A typical client configuration is:
 
@@ -115,8 +119,9 @@ If `init` is interrupted, remove the new directory before trying again.
 }
 ```
 
-It offers `rkb_projects`, `rkb_search`, `rkb_list`, `rkb_show` and `rkb_links`. It has no write tool and accepts no
-paths or other commands. `rkb_show` returns the current revision only.
+It offers `rkb_projects`, `rkb_search`, `rkb_list`, `rkb_show` and `rkb_links`. It has no write tool, unless you
+[allow writes](#let-an-agent-write), and accepts no paths or other commands. `rkb_show` returns the current revision
+only.
 
 As configured above, the server can read every project. To limit it to one existing project, add
 `"args": ["--project", "SLUG"]`. `RKB_HOME` must then be set to an absolute path. Each process serves one scope, which
@@ -136,11 +141,51 @@ The limit covers records and links, not what people wrote: text or `body` that m
 it is, and no reference inside it is followed. The launcher must also keep the client away from the store files and the
 `rkb` command, which are not limited.
 
-The server needs only `PATH`, to find `python3`, and `RKB_HOME`. It never writes records, but SQLite needs to create
-`store.db-wal` and `store.db-shm` in the store directory when they are absent. Without write permission, reads work
-only while both files exist and are readable. This is tested on Linux with a read-only directory and read-only files;
-other systems may differ. If the files are missing, a limited server exits at startup, and an unlimited one reports
-that the query failed.
+The server needs only `PATH`, to find `python3`, and `RKB_HOME`. Without `--allow-write` it never writes
+records, but SQLite needs to create `store.db-wal` and `store.db-shm` in the store directory when they are absent.
+Without write permission, reads work only while both files exist and are readable. This is tested on Linux with a
+read-only directory and read-only files; other systems may differ. If the files are missing, a limited server exits at
+startup, and an unlimited one reports that the query failed.
+
+### Let an agent write
+
+To let an agent add and revise records in one existing project, use exactly
+`"args": ["--project", "SLUG", "--allow-write"]`. This adds one tool, `rkb_write`, to the five above. It cannot delete,
+create projects, attach files or reach another project. The server exits at startup if the store cannot be written or
+the `rkb` beside it does not confirm that it supports this. Passing that check does not promise that a later write will
+succeed: the disk may fill, or another writer may hold the store. A launcher should require this exact value instead:
+
+```json
+{"tools": {}, "experimental": {"rkb/project-scope": {"version": 2, "project": "SLUG", "access": "write"}}}
+```
+
+`rkb_write` takes a `request_id` and one `record` with the fields and limits [described above](#use), except `project`,
+which is always the server's own. Four calls, each using the `uid` and `revision` returned by the one before, record a
+source, a passage in it, a claim and a check:
+
+```json
+{"request_id": "report-1", "record": {"kind": "work", "title": "Sample report", "text": "A synthetic abstract.",
+  "body": {"source": "Synthetic Press, 2020"}}}
+{"request_id": "report-2", "record": {"kind": "passage", "title": "Main result", "text": "The quoted sentence.",
+  "body": {"locator": "p. 3"}, "pins": [{"rel": "quotes", "uid": "<work uid>", "revision": 1}]}}
+{"request_id": "report-3", "record": {"kind": "claim", "title": "Finding", "text": "What the passage supports.",
+  "pins": [{"rel": "basis", "uid": "<passage uid>", "revision": 1}]}}
+{"request_id": "report-4", "record": {"kind": "check", "title": "Finding checked", "text": "Compared with p. 3.",
+  "body": {"outcome": "pass"}, "pins": [{"rel": "checks", "uid": "<claim uid>", "revision": 1}]}}
+```
+
+- **No answer, or "outcome is unknown".** Send the same `request_id` and `record` again. If the first call was stored,
+  this returns its original result, even if the record has been revised since. The order of fields does not matter
+  here, but do not retry through the `rkb` command, which compares input byte for byte.
+- **Revising.** Add `uid` and `expected`, the revision you read, and use a new `request_id`. The new revision replaces
+  `title`, `text`, `body` and `pins`, so repeat what still applies.
+- **`CONFLICT`.** Nothing was stored. Call `rkb_show`, reconsider the change against the current text, and send it with
+  the current revision as `expected`. The message is the same for a missing, imported or other project's record.
+- **`invalid or stale pin`.** Nothing was stored. Read the pinned record again and decide whether its current revision
+  still supports yours before pinning that.
+
+Anything the agent reads may try to instruct it, and with this option it can act on that by writing permanent records.
+Allow it only for a project where you would accept that, and review what it adds.
 
 ## Safety and limits
 

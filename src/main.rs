@@ -7,13 +7,14 @@ use std::{
     path::PathBuf,
 };
 
-const HELP: &str = "rkb [--store DIR] [--project SLUG] COMMAND
+const HELP: &str = "rkb [--store DIR] [--project SLUG [--allow-write]] COMMAND
   init | projects | stats | doctor
   search PROJECT PHRASE [KIND|-] [LIMIT] [OFFSET]
   list PROJECT KIND|- [LIMIT] [OFFSET]
   show UID [REVISION] | history UID | links UID [LIMIT] [OFFSET]
   write REQUEST_ID  (one JSON object on standard input)
---project limits any command except init, doctor and write to one existing project";
+--project limits any command except init, doctor and write to one existing project
+--allow-write also permits write there, without a project field; otherwise it only goes with projects";
 fn num(args: &[String], i: usize, default: usize, max: usize) -> Result<usize> {
     let v = if let Some(x) = args.get(i) {
         x.parse().map_err(|_| "invalid integer")?
@@ -57,8 +58,21 @@ fn bad_escape(json: &str) -> bool {
     }
     false
 }
-fn write(db: &Db, request: &str) -> Result<Vec<String>> {
+fn known(db: &Db, scope: Option<&str>) -> Result<()> {
+    if let Some(p) = scope {
+        let found = format!("SELECT EXISTS (SELECT 1 FROM project WHERE slug={})", q(p));
+        if db.one(&found)? != "1" {
+            return Err("unknown project".into());
+        }
+    }
+    Ok(())
+}
+fn write(db: &Db, request: &str, scope: Option<&str>) -> Result<Vec<String>> {
     if request.is_empty() || request.len() > 128 {
+        return Err("invalid request id".into());
+    }
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"._:-".contains(&b);
+    if scope.is_some() && !request.bytes().all(plain) {
         return Err("invalid request id".into());
     }
     let mut input = String::new();
@@ -69,11 +83,20 @@ fn write(db: &Db, request: &str) -> Result<Vec<String>> {
     if input.len() > 1_048_576 {
         return Err("input too large".into());
     }
-    let request = q(request);
+    // A scoped request ID is stored as a BLOB naming its project. SQLite never equates that with the
+    // TEXT of an unscoped ID, so neither kind can meet the other or another project's.
+    let (request, owner) = match scope {
+        Some(p) => (
+            format!("CAST({} AS BLOB)", q(&format!("{}:{p}{request}", p.len()))),
+            format!("project={}", q(p)),
+        ),
+        None => (q(request), "1".into()),
+    };
     let payload = q(input.trim());
     db.query("BEGIN IMMEDIATE")?;
     // Any error rolls back on closing this one-command connection.
-    let receipt=format!("SELECT json_object('uid',uid,'revision',n) FROM receipt JOIN record USING(id) WHERE request={request}");
+    known(db, scope)?;
+    let receipt=format!("SELECT json_object('uid',uid,'revision',n) FROM receipt JOIN record USING(id) WHERE request={request} AND {owner}");
     if let Some(found) = db
         .query(&format!(
             "SELECT payload={payload} FROM receipt WHERE request={request}"
@@ -83,13 +106,22 @@ fn write(db: &Db, request: &str) -> Result<Vec<String>> {
         if found != "1" {
             return Err("request id reused with different data".into());
         }
-        return db.query(&receipt);
+        return Ok(vec![db.one(&receipt)?]);
     }
     db.query(&format!(
         "CREATE TEMP TABLE input AS SELECT {payload} AS j, char(9,10,11,12,13,32) AS ws;"
     ))?;
     if db.one("SELECT json_valid(j) FROM input")? != "1" || bad_escape(input.trim()) {
         return Err("invalid JSON".into());
+    }
+    if let Some(p) = scope {
+        if db.one("SELECT json_type(j,'$.project') IS NULL FROM input")? != "1" {
+            return Err("invalid record".into());
+        }
+        db.query(&format!(
+            "UPDATE input SET j=json_set(j,'$.project',{})",
+            q(p)
+        ))?;
     }
     let valid=db.one("SELECT coalesce(
       json_type(j)='object' AND json_type(j,'$.project')='text' AND length(j->>'project') BETWEEN 1 AND 100
@@ -132,7 +164,8 @@ fn write(db: &Db, request: &str) -> Result<Vec<String>> {
         "SELECT count(*) FROM pins WHERE dst IS NULL OR dn!=expected OR src=dst
       OR NOT (rel='context' OR (rel='basis' AND k='claim' AND dk IN ('work','passage','claim'))
       OR (rel='checks' AND k='check' AND dk IN ('claim','passage','work'))
-      OR (rel='quotes' AND k='passage' AND dk='work'))",
+      OR (rel='quotes' AND k='passage' AND dk='work'))
+      OR EXISTS (SELECT 1 FROM pins GROUP BY rel,dst HAVING count(*)>1)",
     )? != "0"
     {
         return Err("invalid or stale pin".into());
@@ -157,19 +190,28 @@ fn run() -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
-    let (mut store, mut scope) = (None, None);
-    while let Some(option) = match args[0].as_str() {
-        "--store" => Some(&mut store),
-        "--project" => Some(&mut scope),
-        _ => None,
-    } {
+    let (mut store, mut scope, mut allow) = (None, None, false);
+    loop {
+        let option = match args[0].as_str() {
+            "--store" => &mut store,
+            "--project" => &mut scope,
+            "--allow-write" if !allow && args.len() > 1 => {
+                allow = true;
+                args.remove(0);
+                continue;
+            }
+            _ => break,
+        };
         if args.len() < 3 || option.is_some() {
             return Err(HELP.into());
         }
         args.remove(0);
         *option = Some(args.remove(0));
     }
-    if scope.is_some() && ["init", "doctor", "write"].contains(&args[0].as_str()) {
+    if allow && (scope.is_none() || !["projects", "write"].contains(&args[0].as_str())) {
+        return Err("--allow-write needs --project SLUG, and projects or write".into());
+    }
+    if scope.is_some() && !allow && ["init", "doctor", "write"].contains(&args[0].as_str()) {
         return Err("command not available with --project".into());
     }
     let dir = if let Some(p) = store {
@@ -205,23 +247,24 @@ fn run() -> Result<()> {
             }
         }
     }
-    let db = Db::open(&file, a[0] == "write", init)?;
+    let db = Db::open(&file, allow || a[0] == "write", init)?;
     // Filters rows to the scoped project, if any, before paging.
     let only = |column: &str| match &scope {
         Some(p) => format!("{column}={}", q(p)),
         None => "1".into(),
     };
-    if db.one(&format!(
-        "SELECT {} OR EXISTS (SELECT 1 FROM project WHERE {})",
-        scope.is_none(),
-        only("slug")
-    ))? != "1"
-    {
-        return Err("unknown project".into());
-    }
+    known(&db, scope.as_deref())?;
     let rows=match (a[0].as_str(),a.len()){
         ("init",1)=>vec!["{\"schema\":1}".into()],
-        ("projects",1)=>db.query(&format!("SELECT json_object('project',slug,'title',title) FROM project WHERE {} ORDER BY slug",only("slug")))?,
+        ("projects",1)=>{
+            // With --allow-write this proves, without changing anything, that a write could start. On read-only
+            // files SQLite lets BEGIN IMMEDIATE pass and refuses only a statement that writes.
+            let access=if allow {
+                db.query("BEGIN IMMEDIATE; UPDATE project SET title=title WHERE 0")?;
+                ",'access','write'"
+            }else{""};
+            db.query(&format!("SELECT json_object('project',slug,'title',title{access}) FROM project WHERE {} ORDER BY slug",only("slug")))?
+        }
         ("stats",1)=>db.query(&format!("SELECT json_object('project',project,'origin',origin,'kind',kind,'count',count(*)) FROM record WHERE {} GROUP BY project,origin,kind ORDER BY 1",only("project")))?,
         ("doctor",1)=>{
             // One transaction, so every check sees the same snapshot.
@@ -268,7 +311,7 @@ fn run() -> Result<()> {
              'title',c.title,'snippet',{snip}) FROM current c {join} WHERE c.project={} AND {} {filter} {clause}
              ORDER BY {order} {}",q(&a[1]),only("c.project"),page(a,if search{4}else{3})?))?
         }
-        ("write",2)=>write(&db,&a[1])?,
+        ("write",2)=>write(&db,&a[1],scope.as_deref())?,
         _=>return Err(HELP.into())
     };
     writeln!(io::stdout(), "[{}]", rows.join(",")).map_err(|_| "cannot write output".into())
