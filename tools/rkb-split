@@ -1,0 +1,233 @@
+#!/usr/bin/env -S python3 -I -S -B
+"""Split an rkb-archive snapshot into one new store per project. Needs rkb and rkb-archive beside this file."""
+import contextlib
+import hashlib
+import importlib.machinery
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import types
+
+HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+archive = types.ModuleType("rkb_archive")
+try:
+    importlib.machinery.SourceFileLoader("rkb_archive", str(HERE / "rkb-archive")).exec_module(archive)
+except (OSError, SyntaxError):
+    sys.exit("rkb-split: needs rkb-archive beside it")
+require = archive.require
+
+MINE = "id IN (SELECT id FROM record WHERE project=?)"
+# Every table, in the order in which its rows can be added, and which of them belong to a project.
+TABLES = {
+    "project": "slug=?", "imported": "project=?", "record": "project=?", "revision": MINE,
+    "document": f"digest IN (SELECT digest FROM attachment WHERE {MINE})", "attachment": MINE,
+    "edge": "src IN (SELECT id FROM record WHERE project=?)", "receipt": MINE,
+}
+# Each finds what rkb's own writes cannot leave: a receipt of the wrong form or for other content, a local revision
+# without exactly one receipt, or pins that differ from it. CASE keeps SQLite from parsing what is not JSON text.
+BAD_RECEIPTS = (
+    """SELECT 1 FROM (SELECT request,payload j,id,n FROM receipt) t JOIN record r ON r.id=t.id
+      JOIN revision v ON v.id=t.id AND v.n=t.n WHERE NOT coalesce(CASE WHEN typeof(t.j)='text' AND json_valid(t.j) THEN
+      r.origin='local' AND json_type(t.j)='object' AND t.j=trim(t.j,char(9,10,13,32))
+      AND NOT EXISTS (SELECT 1 FROM json_tree(t.j) GROUP BY parent,key HAVING count(*)>1)
+      AND NOT EXISTS (SELECT 1 FROM json_each(t.j) WHERE key NOT IN
+          ('uid','expected','project','kind','title','text','body','pins'))
+      AND t.j->>'kind'=r.kind AND json_type(t.j,'$.title')='text' AND t.j->>'title'=v.title
+      AND json_type(t.j,'$.text')='text' AND t.j->>'text'=v.text
+      AND coalesce(json_type(t.j,'$.body'),'object')='object' AND json(coalesce(t.j->'body','{}'))=json(v.body)
+      AND coalesce(json_type(t.j,'$.pins'),'array')='array'
+      AND NOT EXISTS (SELECT 1 FROM json_each(t.j,'$.pins') p WHERE p.type!='object'
+          OR json_type(p.value,'$.uid') IS NOT 'text' OR json_type(p.value,'$.rel') IS NOT 'text'
+          OR json_type(p.value,'$.revision') IS NOT 'integer' OR (SELECT count(*) FROM json_each(p.value))!=3)
+      AND CASE WHEN json_type(t.j,'$.uid') IS NULL AND json_type(t.j,'$.expected') IS NULL THEN t.n=1
+          ELSE json_type(t.j,'$.uid')='text' AND json_type(t.j,'$.expected')='integer'
+          AND t.j->>'uid'=r.uid AND t.j->>'expected'=t.n-1 AND t.n>1 END
+      AND CASE typeof(t.request) WHEN 'text' THEN json_type(t.j,'$.project')='text' AND t.j->>'project'=r.project
+          AND length(CAST(t.request AS BLOB)) BETWEEN 1 AND 128 AND instr(CAST(t.request AS BLOB),x'00')=0
+          ELSE json_type(t.j,'$.project') IS NULL END END, 0)""",
+    """SELECT 1 FROM record r JOIN revision v ON v.id=r.id LEFT JOIN receipt t ON t.id=v.id AND t.n=v.n
+      WHERE r.origin='local' GROUP BY v.id,v.n HAVING count(t.id)!=1""",
+    # Every pin in a receipt has one link from that revision, without details, and the other way round.
+    """SELECT 1 FROM (SELECT t.id src,t.n sn,p.value->>'rel' rel,
+          (SELECT d.id FROM record d WHERE d.uid=p.value->>'uid') dst,
+          p.value->>'revision' dn,'{}' detail,1 side FROM receipt t JOIN json_each(t.payload,'$.pins') p
+        UNION ALL SELECT e.src,e.sn,e.rel,e.dst,e.dn,e.detail,-1 FROM edge e JOIN record r ON r.id=e.src
+          WHERE r.origin='local')
+      GROUP BY src,sn,rel,dst HAVING count(*)!=2 OR sum(side)!=0 OR min(dn)!=max(dn) OR min(detail)!=max(detail)""",
+)
+
+
+def rkb(store, command):
+    """Only the named store is used: without an environment, rkb has no other to fall back on."""
+    done = subprocess.run([HERE / "rkb", "--store", store, command], stdin=subprocess.DEVNULL, capture_output=True,
+                          cwd="/", env={})
+    require(done.returncode == 0, f"rkb {command} failed")
+
+
+def connect(store):
+    conn = sqlite3.connect(store / "store.db")
+    conn.execute("PRAGMA trusted_schema=OFF")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return contextlib.closing(conn)
+
+
+def state(root):
+    """Changes with any write to a file or directory. Reading may change access times, which are left out."""
+    found = {}
+    for path in (root, *root.rglob("*")):
+        info = os.lstat(path)
+        found[path] = (info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return found
+
+
+def schema(conn):
+    return conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").fetchall()
+
+
+def rows(conn, slug=None):
+    """A digest of every row, or of every row of one project, by table. repr tells text, blobs and numbers apart."""
+    found = {}
+    for table, mine in TABLES.items():
+        chosen = (f"SELECT * FROM {table}",) if slug is None else (f"SELECT * FROM {table} WHERE {mine}", (slug,))
+        found[table] = {hashlib.sha256(repr(row).encode()).digest() for row in conn.execute(*chosen)}
+    return found
+
+
+def domains(conn):
+    slugs = [slug for slug, in conn.execute("SELECT slug FROM project ORDER BY slug")]
+    require(slugs, "no projects to split")
+    require(all(isinstance(slug, str) and re.fullmatch("[A-Za-z0-9_][A-Za-z0-9._-]{0,99}", slug) for slug in slugs),
+            "a project name is not a safe directory name")
+    require(len({slug.lower() for slug in slugs}) == len(slugs), "project names differ only in case")
+    return slugs
+
+
+def check_receipts(conn):
+    message = "receipt missing or not matching its revision"
+    for query in BAD_RECEIPTS:
+        require(conn.execute(query).fetchone() is None, message)
+    # A scoped request ID is a blob that starts with the length and name of its project.
+    for slug, request in conn.execute("SELECT r.project,t.request FROM receipt t JOIN record r ON r.id=t.id"
+                                      " WHERE typeof(t.request)!='text'"):
+        owner = re.escape(f"{len(slug)}:{slug}".encode())
+        require(isinstance(request, bytes) and re.fullmatch(owner + rb"[A-Za-z0-9._:-]{1,128}", request), message)
+
+
+def fill(source, target, slug):
+    """Copy one project's rows as they are. The schema's triggers check them again and build the search index."""
+    for table, mine in TABLES.items():
+        for row in source.execute(f"SELECT * FROM {table} WHERE {mine} ORDER BY 1,2", (slug,)):
+            if table == "record":
+                row = (*row[:-1], 1)  # head, which has to rise with each revision
+            elif table == "revision" and row[1] > 1:
+                target.execute("UPDATE record SET head=? WHERE id=?", (row[1], row[0]))
+            target.execute(f"INSERT INTO {table} VALUES({','.join('?' * len(row))})", row)
+
+
+def build(src, tmp):
+    """Make and check all stores in tmp / "domains". Gives the digests of their rows."""
+    # SQLite opens only this copy, which restore has checked against the manifest, never the source.
+    copy, stage = tmp / "copy", tmp / "domains"
+    with contextlib.redirect_stdout(io.StringIO()):
+        archive.copy_store("restore", src, copy)
+    rkb(copy, "doctor")
+    stage.mkdir(mode=0o700)
+    parts = {}
+    with connect(copy) as source:
+        listed = dict(source.execute("SELECT digest,size FROM document"))
+        require(set(os.listdir(src / "documents")) == set(listed), "unlisted document")
+        receipt = {"schema": 1, "database": archive.digest(src / "store.db"), "documents": listed}
+        require((src / "manifest.json").read_text() == json.dumps(receipt, sort_keys=True),
+                "manifest is not as backup writes it")
+        for slug in domains(source):
+            store = stage / slug
+            rkb(store, "init")
+            (store / "documents").mkdir(mode=0o700)
+            with connect(store) as target:
+                require(schema(source) == schema(target), "not the current schema")
+                if not parts:
+                    check_receipts(source)
+                with target:
+                    fill(source, target, slug)
+                documents = target.execute("SELECT digest,size FROM document").fetchall()
+            for name, size in documents:
+                saved = store / "documents" / name
+                shutil.copyfile(copy / "documents" / name, saved)
+                require(saved.stat().st_size == size and archive.digest(saved) == name, "document mismatch")
+            rkb(store, "doctor")
+            # Read back what was stored. Closing this connection also removes the journal that doctor leaves.
+            with connect(store) as target:
+                parts[slug] = rows(target)
+            archive.layout(store, True)
+            require(parts[slug] == rows(source, slug), "domain does not match the source")
+        for table, whole in rows(source).items():
+            found = [part[table] for part in parts.values()]
+            require(set().union(*found) == whole and (table == "document" or sum(map(len, found)) == len(whole)),
+                    "domains do not add up to the source")
+    for path in (*stage.rglob("*"), stage):
+        archive.sync(path)
+    return parts
+
+
+class Unconfirmed(Exception):
+    """The complete result is in place, but something failed after that."""
+
+
+def split(src, dst):
+    # Links in parent directories are resolved once, here; the snapshot itself may not be one.
+    src = src.parent.resolve(strict=True) / src.name
+    dst = dst.parent.resolve(strict=True) / dst.name
+    archive.layout(src, True)
+    require({path.name for path in src.iterdir()} == {"store.db", "documents", "manifest.json"},
+            "not exactly the files of a snapshot")
+    require(not os.path.lexists(dst), "destination must be new")
+    require(src.resolve() not in dst.parents, "destination inside source")
+    before = state(src)
+    published = False
+    try:
+        with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+            parts = build(src, Path(tmp))
+            require(state(src) == before, "source changed during the split")
+            archive.publish(Path(tmp) / "domains", dst)
+            published = True
+            archive.sync(dst.parent)
+        counts = {slug: {table: len(found) for table, found in part.items() if table != "project"}
+                  for slug, part in parts.items()}
+        # Not print, whose buffer Python would try to write again at exit.
+        report = (json.dumps({"result": "split", "domains": counts}) + "\n").encode()
+        require(os.write(1, report) == len(report), "incomplete count report")
+    except Exception as err:
+        if published:
+            raise Unconfirmed from err
+        raise
+
+
+def reason(err):
+    """One line without stored text, which some messages of sqlite3 and the decoders quote."""
+    if isinstance(err, sqlite3.Error):
+        return "SQLite error " + getattr(err, "sqlite_errorname", type(err).__name__)
+    if type(err) is ValueError or isinstance(err, OSError):
+        return str(err)
+    return f"damaged snapshot or unusable path ({type(err).__name__})"
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    # An empty path would otherwise mean the current directory.
+    if len(sys.argv) != 3 or not all(sys.argv):
+        sys.exit("rkb-split SNAPSHOT NEW_DIRECTORY")
+    try:
+        split(Path(sys.argv[1]).absolute(), Path(sys.argv[2]).absolute())
+    except Unconfirmed as err:
+        sys.stderr.write(f"rkb-split: complete result in place, but not confirmed: {reason(err.__cause__)}\n")
+        sys.exit(3)
+    except Exception as err:
+        sys.exit("rkb-split: " + reason(err))
