@@ -6,18 +6,19 @@ changed. Everything lives in one SQLite database on your machine. The software m
 
 ## Set up
 
-You need Linux, Rust, Python 3.11 or newer for the two tools, and SQLite with FTS5 (library and
+You need Linux, Rust, Python 3.11 or newer for the three tools, and SQLite with FTS5 (library and
 development files). Use SQLite 3.45.1 or newer for both Rust and Python; older versions are untested and may check less.
 Testing uses Linux, Rust 1.98 and Python 3.12. There are no other dependencies.
 
 ```sh
 cargo build --release --locked --offline
 python3 -I -B tests/check.py "$PWD/target/release/rkb"
+python3 -I -B tests/split_check.py "$PWD/target/release/rkb"
 ```
 
-The test uses only synthetic data in a temporary directory. To install, copy `target/release/rkb`,
-`tools/rkb-archive` and `tools/rkb-mcp` into the same directory on your `PATH`. The MCP server runs the `rkb` that
-sits beside it.
+The tests use only synthetic data in temporary directories. To install, copy `target/release/rkb`,
+`tools/rkb-archive`, `tools/rkb-split` and `tools/rkb-mcp` into the same directory on your `PATH`. The MCP server runs
+the `rkb` that sits beside it, and `rkb-split` uses both `rkb` and `rkb-archive` there.
 
 The store is `~/.local/share/rkb` unless `RKB_HOME` or `--store DIR` names another directory. `rkb init` creates
 that directory, readable only by you. Its parent must exist and the directory itself must not.
@@ -107,6 +108,60 @@ filesystems lack. Without it, both commands stop with an error and leave nothing
 `doctor` checks the database, its search index, revision sequences and project boundaries. It does not read document
 files; a backup does. If a run is killed, a `tmp*` directory holding a partial copy may remain beside the destination.
 If `init` is interrupted, remove the new directory before trying again.
+
+## Split into one store per project
+
+`rkb-split` turns a snapshot of one library into a new directory with one independent store for each project, named
+after it. It has been tested with synthetic data only.
+
+1. Stop everything that uses the library, including agents and `rkb-queue`, and keep it stopped. Later writes would be
+   missing from the result.
+2. Make the snapshot, as a separate step. `rkb-split` reads only that snapshot. It never opens a live store or makes a
+   backup, and it refuses a store directory.
+3. Split it into a directory that does not exist yet, outside the snapshot, then check the result.
+
+```sh
+rkb --store /path/to/library doctor
+rkb-archive backup /path/to/library /path/to/snapshot
+rkb-split /path/to/snapshot /path/to/new-stores
+rkb --store /path/to/new-stores/SLUG doctor
+```
+
+**What is kept.** Each store has its project's title, records with their UIDs, every revision and time, links with
+their exact pins and details, import data, request receipts and documents. A document that several projects cite is
+copied into each of their stores. References in `body`, such as URLs or paths, are kept as text and never followed. A
+project without records becomes an empty store. The search index is built anew from the project's own records.
+
+**What is refused.** The command stops with one line on standard error and exit status 1, without putting anything at
+the destination, if anything is in doubt:
+
+- The snapshot has a journal, a link, or a missing, extra or changed file, or fails `doctor`.
+- A revision written by `rkb` does not have exactly one receipt that matches its project, content and pins, or a
+  document belongs to no record.
+- A project name is not 1 to 100 ASCII letters, digits, `.`, `_` or `-`, starts with `.` or `-`, or differs from
+  another only in case. RKB cannot rename a project.
+
+Before anything appears at the destination, every store is compared with the snapshot row by row and passes `doctor`,
+and together they must hold all of it. The complete set is then put in place in one step, under the same conditions as
+[a restore](#back-up-and-restore), and the number of rows in each store is printed. The snapshot is not changed, apart
+from access times. The run needs free space beside the destination for a second copy of the snapshot as well as the new
+stores.
+
+**After a failure.** Exit status 3 means that the complete, checked result is in place, but that a later step failed:
+flushing its directory to disk, removing the temporary copies, or printing the counts. Run `doctor` on each store
+before you use it, or remove the new directory and split again. A killed or interrupted run can leave a private `tmp*`
+directory with partial copies beside the destination. Remove it. If the destination exists after such a run, it is
+complete, but treat it as after status 3. Keep the library and the snapshot until you have checked the new stores.
+
+**Afterwards the stores know nothing of each other.**
+
+- Send a retry to the store of the same project, in the same way as the first time, with or without `--project`. It
+  then returns the original result, even if the record has been revised since.
+- Another store does not recognize it. Without `--project`, a write that names another project creates that project
+  there, with a second copy of the record.
+- Request IDs used without `--project` were unique across the library. Now each store has its own, and nothing notices
+  when two stores use the same one for different writes.
+- Links between stores are not possible. Back up each store separately.
 
 ## Agent access
 
