@@ -716,13 +716,23 @@ with tempfile.TemporaryDirectory() as name:
     everywhere(dict(type="book", title="Small", DOI="10.5555.12/\u1e96"), f"DUPLICATE DOI: {ways[0].one('Capital')['uid']}")
     # Each spelling finds it, also the one that an export gives, although its text now has neither. So do the filters and pages.
     capital = ways[0].one("Capital")
-    (imported_doi,) = legacy(strict, dict(type="book", title="By import", DOI="https://doi.org/10.5555.13/\u1e96"))
+    imported_doi, upper = legacy(strict, dict(type="book", title="By import", DOI="https://doi.org/10.5555.13/\u1e96"),
+                                 dict(type="book", title="Upper", DOI="10.5555.14/E\u0301"))
+    # A capital that composes stays a capital, in an export and when compared.
+    text, _ = exported(ways[1], "csl-json", find=upper)
+    assert json.loads(text)[0]["DOI"] == "10.5555.14/\u00c9"
+    everywhere(dict(type="book", title="Composed", DOI="10.5555.14/\u00c9"), f"DUPLICATE DOI: {upper}")
+    everywhere(dict(type="book", title="Composed", DOI="10.5555.14/E\u0301"), "invalid entry")
+    for way in ways:
+        for spelling in ("10.5555.14/\u00c9", "10.5555.14/E\u0301"):
+            assert way.call("cite", request_id="bad", entry=dict(title="Composed", DOI=spelling)).startswith(f"DUPLICATE DOI: {upper}")
     for way in ways:
         text, _ = exported(way, "csl-json", find=capital["uid"])
         assert json.loads(text)[0]["DOI"] == "10.5555.12/\u1e96"
         assert way.call("search", project="demo", phrase="10.5555.12") == []
         for uid, spellings in ((capital["uid"], ("10.5555.12/\u1e96", "10.5555.12/h\u0331", "10.5555.12/H\u0331", "https://doi.org/10.5555.12/\u1e96")),
-                               (imported_doi, ("10.5555.13/\u1e96", "10.5555.13/h\u0331", "doi:10.5555.13/H\u0331"))):
+                               (imported_doi, ("10.5555.13/\u1e96", "10.5555.13/h\u0331", "doi:10.5555.13/H\u0331")),
+                               (upper, ("10.5555.14/\u00c9", "10.5555.14/E\u0301", "https://doi.org/10.5555.14/\u00c9"))):
             for spelling in spellings:
                 assert [x["uid"] for x in way.bib(spelling)] == [uid] and way.bib(spelling, offset=1) == [], spelling
                 for form in ("csl-json", "bibtex"):

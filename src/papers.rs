@@ -392,9 +392,10 @@ pub fn attached(db: &Db, uid: &str) -> Result<bool> {
     Ok(db.one(&found)? == "1")
 }
 
-/// A DOI without what precedes it in a link, in lower case, or NULL.
+/// A DOI without what precedes it in a link, or NULL. Its letters stay as they are, because `same_doi` must compose them
+/// before it makes them small.
 fn doi(x: &str) -> String {
-    format!("CASE WHEN instr({x},'10.')>0 THEN lower(trim(substr({x},instr({x},'10.')))) END")
+    format!("CASE WHEN instr({x},'10.')>0 THEN trim(substr({x},instr({x},'10.'))) END")
 }
 /// The one form in which DOIs are compared. A small letter may compose where its capital does not, and the other way round.
 fn same_doi(text: &str) -> String {
