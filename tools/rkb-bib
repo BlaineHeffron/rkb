@@ -12,6 +12,14 @@ BATCH = 50
 ROOM = 7 << 20  # bytes of items in one request to rkb-mcp, whose lines are limited
 
 
+def usable(item):
+    """Whether rkb-mcp can take this item, right or wrong, without refusing those sent with it."""
+    try:
+        return len(json.dumps(item)) + 2 <= ROOM and bool(json.dumps(item, ensure_ascii=False, allow_nan=False).encode())
+    except (ValueError, RecursionError):
+        return False
+
+
 def main(args):
     command, *rest = args[:args.index("--")] if "--" in args else sys.exit(USAGE)
     if not (command == "import" and len(rest) == 2 or command == "export" and rest in (["csl-json"], ["bibtex"])):
@@ -44,16 +52,17 @@ def main(args):
 
     clean = True
     if command == "import":
-        sizes, start = [len(json.dumps(item)) + 2 for item in items], 0
+        fine = [usable(item) for item in items]
+        sizes, start = [len(json.dumps(item)) + 2 if ok else ROOM + 1 for item, ok in zip(items, fine)], 0
         while start < len(items):
+            if not fine[start]:
+                clean = False
+                print(json.dumps(dict(item=start, error="Invalid entry: not usable text, or too large")))
+                start += 1
+                continue
             count = 1
             while count < BATCH and start + count < len(items) and sum(sizes[start:start + count + 1]) <= ROOM:
                 count += 1
-            if sizes[start] > ROOM:
-                clean = False
-                print(json.dumps(dict(item=start, error="Invalid entry: too large")))
-                start += 1
-                continue
             result = call("rkb_import", request_id=f"{rest[0]}.{start}", items=items[start:start + count])
             for row in json.loads(result["content"][0]["text"]):
                 clean &= "error" not in row
@@ -62,7 +71,7 @@ def main(args):
                 sys.exit("rkb-bib: stopped, retry with the same request id and file")
             start += count
     else:
-        parts, offset, limit = [], 0, BATCH
+        parts, offset, limit, state = [], 0, BATCH, None
         while offset is not None:
             result = call("rkb_export", project=slug, format=rest[0], limit=limit, offset=offset)
             if result.get("isError"):
@@ -72,6 +81,10 @@ def main(args):
                 continue
             text, report = (part["text"] for part in result["content"])
             report = json.loads(report)
+            # Nothing is written before the last page, so a file never mixes two states or lacks a work that moved.
+            if state and report["state"] not in (None, state):
+                sys.exit("rkb-bib: the bibliography changed during the export, nothing was written, run it again")
+            state = report["state"] or state
             parts.append(text)
             for uid, why in report["skipped"].items():
                 clean = False

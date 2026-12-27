@@ -132,8 +132,12 @@ impl Db {
     }
 
     pub fn query(&self, sql: &str) -> Result<Vec<String>> {
+        self.query_within(sql, self.1)
+    }
+    /// The same with another limit, for rows that are not part of a result.
+    pub fn query_within(&self, sql: &str, most: usize) -> Result<Vec<String>> {
         let sql = CString::new(sql).map_err(|_| "NUL in query")?;
-        let mut found = Found { rows: Vec::new(), left: self.1, full: false };
+        let mut found = Found { rows: Vec::new(), left: most, full: false };
         // SAFETY: the handle, input and callback storage live through exec.
         let code = unsafe {
             sqlite3_exec(

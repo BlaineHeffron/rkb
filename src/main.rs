@@ -10,7 +10,8 @@ const HELP: &str = "rkb [--store DIR] [--project SLUG [--allow-write]] COMMAND
   search PROJECT PHRASE [KIND|-] [LIMIT] [OFFSET]
   list PROJECT KIND|- [LIMIT] [OFFSET]
   show UID [REVISION] | history UID | links UID [LIMIT] [OFFSET]
-  bib PROJECT UID|DOI|KEY|PHRASE|- [LIMIT] [OFFSET] | pdf UID [OFFSET]
+  bib PROJECT UID|DOI|KEY|PHRASE|- [LIMIT] [OFFSET] [PDF_OFFSET] | pdf UID [OFFSET]
+  entries PROJECT UID|DOI|KEY|PHRASE|- [LIMIT] [OFFSET]  (as bib, for an export)
   write REQUEST_ID  (one JSON object on standard input)
   inbox [OFFSET] | cite REQUEST_ID | attach REQUEST_ID  (only with --allow-write; the last two as write)
 --project limits any command except init, doctor and write to one existing project
@@ -126,7 +127,13 @@ fn run() -> Result<()> {
             kind: kind(a, 3),
             page: page(a, 4)?,
         },
-        ("bib", 3..=5) => Query::Bib {
+        ("bib", 3..=6) => Query::Bib {
+            project: &a[1],
+            find: kind(a, 2),
+            page: page(a, 3)?,
+            pdfs: num(a, 5, 0)?,
+        },
+        ("entries", 3..=5) => Query::Entries {
             project: &a[1],
             find: kind(a, 2),
             page: page(a, 3)?,

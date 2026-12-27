@@ -1,6 +1,7 @@
 //! RKB commands for any caller. Nothing here reads arguments, environment or standard streams, prints, or exits.
 //! Each command runs on its own connection, which is closed and checked before the result is returned.
 mod db;
+mod nfc;
 mod papers;
 mod service;
 #[cfg(test)]
@@ -87,8 +88,17 @@ pub enum Query<'a> {
         uid: &'a str,
         page: Page,
     },
-    /// The works of a project as a bibliography, or those that match a UID, DOI, citation key or phrase.
+    /// The works of a project as a bibliography, or those that match a UID, DOI, citation key or phrase. Each lists some
+    /// of its PDFs, from the given one onward, and says how many it has.
     Bib {
+        project: &'a str,
+        find: Option<&'a str>,
+        page: Page,
+        pdfs: usize,
+    },
+    /// The same works for an export: without PDFs, but with the state of the whole bibliography. Pages with one state
+    /// fit together.
+    Entries {
         project: &'a str,
         find: Option<&'a str>,
         page: Page,
@@ -231,13 +241,23 @@ impl Key {
         })
     }
     /// The result this request already has, if any. The inner error means that its receipt exists but is damaged.
-    fn stored(&self, db: &Db) -> Result<Option<Result<Receipt>>> {
+    fn stored(&self, db: &Db, act: Act) -> Result<Option<Result<Receipt>>> {
+        const REUSED: &str = "request id reused with different data";
         let Key { request, payload, .. } = self;
         let same = db.query(&format!("SELECT payload={payload} FROM receipt WHERE request={request}"))?;
         match same.first().map(String::as_str) {
             None => Ok(None),
-            Some("1") => Ok(Some(self.receipt(db))),
-            Some(_) => Err("request id reused with different data".into()),
+            Some("1") => {
+                let receipt = self.receipt(db);
+                // A plain write may have stored the same record, without the PDF.
+                if let (Act::Attach, Ok(r)) = (act, &receipt) {
+                    if !papers::attached(db, &r.uid)? {
+                        return Err(REUSED.into());
+                    }
+                }
+                Ok(Some(receipt))
+            }
+            Some(_) => Err(REUSED.into()),
         }
     }
 }
@@ -253,14 +273,8 @@ fn prepare(
     db.query("BEGIN IMMEDIATE")
         .and_then(|_| known(db, scope))
         .map_err(Outcome::Rejected)?;
-    match key.stored(db) {
+    match key.stored(db, special.0) {
         Ok(None) => add(db, key, scope, input, special).map_err(Outcome::Rejected),
-        Ok(Some(Ok(receipt))) if special.0 == Act::Attach => match papers::attached(db, &receipt.uid) {
-            Ok(true) => Err(Outcome::Replayed(receipt)),
-            // The same record was stored by a plain write, without the PDF.
-            Ok(false) => Err(Outcome::Rejected("request id reused with different data".into())),
-            Err(e) => Err(Outcome::Unknown(e)),
-        },
         Ok(Some(Ok(receipt))) => Err(Outcome::Replayed(receipt)),
         Err(e) if e.code.is_none() => Err(Outcome::Rejected(e)),
         // An earlier call may have stored this write.
@@ -360,14 +374,14 @@ fn finish(db: Db, outcome: Outcome) -> Outcome {
     }
 }
 /// Finds out, in one snapshot on a new connection, whether the write is stored although COMMIT failed.
-fn recover(file: &Path, key: &Key, failure: Error) -> Outcome {
+fn recover(file: &Path, key: &Key, act: Act, failure: Error) -> Outcome {
     // The store's files may have changed since the session opened, so check them again.
     let dir = file.parent().unwrap_or(file);
     let db = match locate(dir).and_then(|file| Db::open(&file, false, false)) {
         Ok(db) => db,
         Err(e) => return Outcome::Unknown(e),
     };
-    let outcome = match db.query("BEGIN").and_then(|_| key.stored(&db)) {
+    let outcome = match db.query("BEGIN").and_then(|_| key.stored(&db, act)) {
         Ok(Some(Ok(receipt))) => Outcome::Replayed(receipt),
         Ok(None) => Outcome::Rejected(failure),
         Ok(Some(Err(e))) | Err(e) => Outcome::Unknown(e),
@@ -461,7 +475,7 @@ impl Session {
             Ok(()) => finish(db, Outcome::Unknown("transaction still open after commit".into())),
             // Only a busy store (5) or a broken constraint (19) leaves the store itself in no doubt.
             Err(e) if matches!(e.code, Some(5 | 19)) => match db.end() {
-                Ok(()) => recover(&file, &key, e),
+                Ok(()) => recover(&file, &key, act, e),
                 Err(e) => Outcome::Unknown(e),
             },
             Err(e) => finish(db, Outcome::Unknown(e)),
@@ -571,7 +585,8 @@ impl Session {
             Query::List { project, kind, page } => current(project, [
                 "substr(c.text,1,180)", "", &of_kind(kind), "", "c.title,c.uid", &page.sql()?,
             ]),
-            Query::Bib { project, find, page } => papers::bibliography(db, project, find, &page, &only("project")),
+            Query::Bib { project, find, page, pdfs } => papers::bibliography(db, project, find, (&page, Some(pdfs)), &only("project")),
+            Query::Entries { project, find, page } => papers::bibliography(db, project, find, (&page, None), &only("project")),
             Query::Inbox { offset } => match &self.scope {
                 Some(slug) if self.write => papers::inbox(db, self.dir(), slug, within(offset, 0, 1_000_000)?),
                 _ => Err("the inbox needs a project that may be written".into()),

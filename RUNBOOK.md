@@ -204,6 +204,9 @@ No release so far has changed the schema, including the one that added [PDFs and
    what the store lists, perhaps since long before the upgrade.
 4. Start and open as usual, and make an [inbox](README.md#from-a-pdf-to-a-citation) for each project that needs one.
 
+An entry that an earlier version stored in a form that is now refused stays readable. `rkb_export` lists it under
+`skipped` if it cannot be exported. Give it a whole new entry with `rkb_cite`.
+
 To go back, stop the queue and use the old programs with the same store. Entries and attachments then are ordinary works
 and notes. With those programs, do not revise them: they do not apply the rules for entries.
 

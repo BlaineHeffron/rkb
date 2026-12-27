@@ -886,6 +886,8 @@ fn reads_match_the_core_within_one_project() {
     assert_eq!(stored(&t.ask("demo", "second", &note("second", &pin))).0, "committed");
     let foreign = t.ask("other", "foreign", &note("foreign", ""));
     let foreign = uid(stored(&foreign).1);
+    let work = r#"{"kind":"work","title":"paper","text":"x"}"#;
+    assert_eq!(stored(&t.ask("demo", "work", work)).0, "committed");
     let before = t.titles();
 
     let page = || Page { limit: 10, offset: 0 };
@@ -901,6 +903,9 @@ fn reads_match_the_core_within_one_project() {
          Query::List { project: "demo", kind: Some("note"), page: page() }),
         (vec!["show", first], Query::Show { uid: first, revision: None }),
         (vec!["links", first, "10", "0"], Query::Links { uid: first, page: page() }),
+        (vec!["bib", "demo", "-", "10", "0"], Query::Bib { project: "demo", find: None, page: page(), pdfs: 0 }),
+        (vec!["bib", "demo", "paper", "10", "0", "7"], Query::Bib { project: "demo", find: Some("paper"), page: page(), pdfs: 7 }),
+        (vec!["entries", "demo", "-", "10", "0"], Query::Entries { project: "demo", find: None, page: page() }),
     ] {
         let found = rows(&t, "demo", &args);
         assert_eq!(found, direct(same));
@@ -912,6 +917,8 @@ fn reads_match_the_core_within_one_project() {
         vec!["links", foreign, "10", "0"],
         vec!["search", "other", "synthetic", "-", "10", "0"],
         vec!["list", "other", "-", "10", "0"],
+        vec!["bib", "other", "-", "10", "0"],
+        vec!["entries", "other", "-", "10", "0"],
     ] {
         assert_eq!(rows(&t, "demo", &args), "[]\n");
     }
@@ -938,6 +945,8 @@ fn reads_match_the_core_within_one_project() {
         (vec!["doctor"], invalid),
         (vec!["history", first], invalid),
         (vec!["show"], invalid),
+        (vec!["bib", "demo", "-", "10", "0", "0", "0"], invalid),
+        (vec!["entries", "demo", "-", "10", "0", "0"], invalid),
         (vec!["show", first, "1"], invalid),
         (vec!["SELECT 1"], invalid),
         (vec!["links", first, "x", "0"], "refused\tinvalid integer"),

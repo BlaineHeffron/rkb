@@ -6,13 +6,14 @@
 //!   store, named after their digest.
 use crate::{
     db::{literal as q, Db},
-    Error, Page, Result,
+    nfc::nfc,
+    within, Error, Page, Result,
 };
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// The largest PDF accepted, in bytes.
@@ -21,6 +22,9 @@ const MAX_PDF: u64 = 64 << 20;
 const CHUNK: u64 = 512 << 10;
 /// The most inbox files in one answer. Each is read whole.
 const FILES: usize = 10;
+/// The most PDFs, and characters of each title, that one work has in one answer, so that any work fits in one.
+const PDFS: usize = 20;
+const TITLE: usize = 200;
 const DAMAGED: &str = "stored PDF is missing or damaged";
 const ABSENT: &str = "PDF is not in the inbox";
 
@@ -36,40 +40,53 @@ const K: [u32; 64] = [
 ];
 /// SHA-256 in lower-case hex.
 pub fn sha256(data: &[u8]) -> String {
+    digest(data).expect("memory can be read").0
+}
+/// SHA-256 of all that can be read, a part at a time, and its length.
+fn digest(mut from: impl Read) -> io::Result<(String, u64)> {
+    const PART: usize = 64 << 10;
     let mut h: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
-    let whole = data.len() / 64 * 64;
-    let mut end = data[whole..].to_vec();
-    end.push(0x80);
-    end.resize((end.len() + 8).next_multiple_of(64) - 8, 0);
-    end.extend((data.len() as u64 * 8).to_be_bytes());
-    for block in data[..whole].chunks_exact(64).chain(end.chunks_exact(64)) {
-        let mut w = [0u32; 64];
-        for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
-            *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let (mut data, mut length, mut last) = (Vec::with_capacity(PART + 128), 0, false);
+    while !last {
+        data.clear();
+        let count = from.by_ref().take(PART as u64).read_to_end(&mut data)?;
+        length += count as u64;
+        last = count < PART;
+        if last {
+            data.push(0x80);
+            data.resize((data.len() + 8).next_multiple_of(64) - 8, 0);
+            data.extend((length * 8).to_be_bytes());
         }
-        for i in 16..64 {
-            let (a, b) = (w[i - 15], w[i - 2]);
-            let s0 = a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3);
-            let s1 = b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let mut v = h;
-        for i in 0..64 {
-            let [a, b, c, d, e, f, g, last] = v;
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let t1 = last.wrapping_add(s1).wrapping_add((e & f) ^ (!e & g));
-            let t1 = t1.wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let t2 = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
-            v = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
-        }
-        for (sum, x) in h.iter_mut().zip(v) {
-            *sum = sum.wrapping_add(x);
-        }
+        data.chunks_exact(64).for_each(|block| mix(&mut h, block));
     }
-    h.iter().map(|x| format!("{x:08x}")).collect()
+    Ok((h.iter().map(|x| format!("{x:08x}")).collect(), length))
+}
+fn mix(h: &mut [u32; 8], block: &[u8]) {
+    let mut w = [0u32; 64];
+    for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
+        *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    }
+    for i in 16..64 {
+        let (a, b) = (w[i - 15], w[i - 2]);
+        let s0 = a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3);
+        let s1 = b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+    let mut v = *h;
+    for i in 0..64 {
+        let [a, b, c, d, e, f, g, last] = v;
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let t1 = last.wrapping_add(s1).wrapping_add((e & f) ^ (!e & g));
+        let t1 = t1.wrapping_add(K[i]).wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let t2 = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
+        v = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
+    }
+    for (sum, x) in h.iter_mut().zip(v) {
+        *sum = sum.wrapping_add(x);
+    }
 }
 
 /// Opens a regular file with one name, never through a link. Also gives its size.
@@ -100,6 +117,38 @@ fn number(data: &[u8]) -> Option<(usize, &[u8])> {
     let end = data.iter().position(|b| !b.is_ascii_digit()).unwrap_or(data.len());
     Some((std::str::from_utf8(&data[..end]).ok()?.parse().ok()?, &data[end..]))
 }
+/// Takes a cross-reference table: sections that each hold as many entries as they say, then a trailer.
+fn table(mut rest: &[u8]) -> Option<()> {
+    let next = |data| number(<[u8]>::trim_ascii_start(data));
+    loop {
+        let mut count;
+        (_, rest) = next(rest)?;
+        (count, rest) = next(rest)?;
+        while count > 0 {
+            (_, rest) = next(rest)?;
+            (_, rest) = next(rest)?;
+            rest = rest.trim_ascii_start();
+            rest = rest.strip_prefix(b"n").or(rest.strip_prefix(b"f"))?;
+            count -= 1;
+        }
+        if let Some(trailer) = rest.trim_ascii_start().strip_prefix(b"trailer") {
+            return trailer.trim_ascii_start().starts_with(b"<<").then_some(());
+        }
+    }
+}
+/// Takes an object that is a cross-reference stream, by the type in its dictionary.
+fn stream(part: &[u8]) -> Option<()> {
+    let (_, rest) = number(part)?;
+    let (_, rest) = number(rest.trim_ascii_start())?;
+    let object = rest.trim_ascii_start().strip_prefix(b"obj")?.trim_ascii();
+    let dictionary = object[..find(object, b"stream")?].trim_ascii_end();
+    let mut types = dictionary.windows(5).enumerate().filter(|(_, w)| w == b"/Type").map(|(at, _)| &dictionary[at + 5..]);
+    let named = |after: &[u8]| {
+        let end = after.trim_ascii_start().strip_prefix(b"/XRef")?.first()?;
+        (end.is_ascii_whitespace() || b"/<>[(".contains(end)).then_some(())
+    };
+    (dictionary.starts_with(b"<<") && dictionary.ends_with(b">>")).then(|| types.find_map(named))?
+}
 /// Whether the file ends with the place of a cross-reference table or stream, and has one there. `header` is where the
 /// PDF begins: some files have other bytes first, which their own offsets may or may not count.
 fn has_table(data: &[u8], header: usize) -> Option<bool> {
@@ -111,14 +160,7 @@ fn has_table(data: &[u8], header: usize) -> Option<bool> {
     let body = &data[..start];
     let at = |place: usize| {
         let part = body.get(place..)?.trim_ascii_start();
-        if let Some(table) = part.strip_prefix(b"xref") {
-            number(table.trim_ascii_start())?;
-            return find(table, b"trailer");
-        }
-        let (_, rest) = number(part)?;
-        let (_, rest) = number(rest.trim_ascii_start())?;
-        let object = rest.trim_ascii_start().strip_prefix(b"obj")?;
-        find(&object[..find(object, b"stream")?], b"/XRef")
+        part.strip_prefix(b"xref").map_or_else(|| stream(part), table)
     };
     Some(rest.trim_ascii().is_empty() && offset > 0
         && (at(offset).is_some() || at(offset.checked_add(header)?).is_some()))
@@ -146,38 +188,43 @@ fn read_pdf(path: &Path, unreadable: &str) -> Result<Vec<u8>> {
 /// Reads a PDF from the operator's inbox for one project, or gives nothing if it is not there. The name can only be that
 /// of a file directly in it.
 fn receive(dir: &Path, slug: &str, name: &str) -> Result<Option<Vec<u8>>> {
-    let folder = dir.join("inbox").join(slug);
-    let path = folder.join(name);
     if !is_pdf_name(name) {
         return Err(ABSENT.into());
     }
-    if !plain(slug) || !is_folder(&dir.join("inbox")) || !is_folder(&folder) || fs::symlink_metadata(&path).is_err() {
+    let Some(path) = inbox_of(dir, slug).map(|folder| folder.join(name)).filter(|p| fs::symlink_metadata(p).is_ok()) else {
         return Ok(None);
-    }
+    };
     read_pdf(&path, "linked, special or unreadable file").map(Some)
 }
-/// Whether a project's name can name its inbox.
-fn plain(slug: &str) -> bool {
+/// The inbox of a project, if its name can name one and there is one with exactly that name. Where a filesystem ignores
+/// case, another project may differ only in that.
+fn inbox_of(dir: &Path, slug: &str) -> Option<PathBuf> {
     let safe = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
-    !slug.starts_with('.') && slug.bytes().all(safe)
+    let (all, folder) = (dir.join("inbox"), dir.join("inbox").join(slug));
+    let usable = !slug.starts_with('.') && slug.bytes().all(safe) && is_folder(&all) && is_folder(&folder);
+    (usable && fs::read_dir(all).ok()?.any(|e| e.is_ok_and(|e| e.file_name() == slug))).then_some(folder)
 }
 fn is_pdf_name(name: &str) -> bool {
     let odd = |c: char| c == '/' || c.is_control();
     !name.starts_with('.') && !name.contains(odd) && name.to_ascii_lowercase().ends_with(".pdf")
 }
 
+/// Whether the record `h` is in the project of the work with this row ID. A damaged store may link across projects, and
+/// nothing of the far side may show.
+fn beside(work: &str, h: &str) -> String {
+    format!("{h}.project=(SELECT project FROM record WHERE id={work})")
+}
 /// The records that carry a PDF of the work with this row ID: the work itself, if imported so, and the notes for it.
 fn carriers(work: &str) -> String {
     format!("SELECT {work} UNION ALL SELECT e.src FROM edge e JOIN record h ON h.id=e.src AND h.head=e.sn
-      WHERE e.dst={work} AND e.rel='context' AND h.kind='note' AND h.origin='local'")
+      WHERE e.dst={work} AND e.rel='context' AND h.kind='note' AND h.origin='local' AND {}", beside(work, "h"))
 }
 
 /// What waits in the inbox of a project, ten files at a time.
 pub fn inbox(db: &Db, dir: &Path, slug: &str, offset: usize) -> Result<Vec<String>> {
-    let folder = dir.join("inbox").join(slug);
-    if !plain(slug) || !is_folder(&dir.join("inbox")) || !is_folder(&folder) {
+    let Some(folder) = inbox_of(dir, slug) else {
         return Ok(Vec::new());
-    }
+    };
     let entries = fs::read_dir(&folder).map_err(|_| "cannot read the inbox")?;
     let names = entries.filter_map(|e| e.ok()?.file_name().into_string().ok());
     let mut names: Vec<_> = names.filter(|n| is_pdf_name(n)).collect();
@@ -239,7 +286,9 @@ pub fn intact(db: &Db, dir: &Path) -> Result<bool> {
     Ok(usable && listed.iter().all(|row| {
         let (digest, size) = row.split_once(' ').unwrap_or_default();
         let file = stored(dir, digest).filter(|(_, length)| length.to_string() == size);
-        file.and_then(whole).is_some_and(|data| sha256(&data) == digest)
+        // An import may have brought files of any size, so none is held in memory.
+        file.and_then(|(file, _)| crate::papers::digest(file).ok())
+            .is_some_and(|(found, length)| found == digest && length.to_string() == size)
     }))
 }
 
@@ -350,7 +399,7 @@ fn doi(x: &str) -> String {
 /// The notes that describe the work with this row ID.
 fn describing(work: &str) -> String {
     format!("SELECT n.id FROM edge e JOIN current n ON n.id=e.src AND n.head=e.sn WHERE e.dst={work} AND e.rel='context'
-      AND n.kind='note' AND n.origin='local' AND json_type(n.body,'$.csl') IS 'object'")
+      AND n.kind='note' AND n.origin='local' AND json_type(n.body,'$.csl') IS 'object' AND {}", beside(work, "n"))
 }
 /// Every work of a project with what describes it: its own `csl`, a note, or only what an import happens to have.
 /// `suid` is the record to revise, if one can be.
@@ -364,8 +413,15 @@ fn entries(project: &str) -> String {
       WHERE w.kind='work' AND w.project={}", describing("w.id"), q(project))
 }
 
-/// The works of a project as a bibliography. `find` is a UID, a DOI, a citation key or a phrase.
-pub fn bibliography(db: &Db, project: &str, find: Option<&str>, page: &Page, only: &str) -> Result<Vec<String>> {
+/// The works of a project as a bibliography. `find` is a UID, a DOI, a citation key or a phrase. Each work has its PDFs
+/// from the given one onward, or, without that, the state of the bibliography.
+pub fn bibliography(
+    db: &Db,
+    project: &str,
+    find: Option<&str>,
+    (page, pdfs): (&Page, Option<usize>),
+    only: &str,
+) -> Result<Vec<String>> {
     let chosen = match find {
         None => "1".into(),
         Some(f) if f.trim().is_empty() => return Err("empty phrase".into()),
@@ -382,12 +438,22 @@ pub fn bibliography(db: &Db, project: &str, find: Option<&str>, page: &Page, onl
     let fine = usable(key);
     let shared = format!("SELECT lower({key}) FROM ({}) WHERE {fine} GROUP BY 1 HAVING count(*)>1", entries(project));
     let own = format!("CASE WHEN {fine} AND lower({key}) NOT IN ({shared}) THEN {key} END");
-    db.query(&format!("SELECT json_object('uid',uid,'revision',head,'origin',origin,'key',{own},
-      'entry',json(CASE WHEN suid IS NOT NULL THEN json_object('uid',suid,'revision',shead) END),'csl',json(csl),
+    let more = if let Some(from) = pdfs {
+        let carriers = carriers("w.id");
+        format!("'pdf_count',(SELECT count(*) FROM attachment WHERE id IN ({carriers})),
       'pdfs',json((SELECT json_group_array(json_object('uid',uid,'title',title,'sha256',digest,'size',size)) FROM
-        (SELECT p.uid,p.title,d.digest,d.size FROM attachment a JOIN document d USING(digest) JOIN current p ON p.id=a.id
-         WHERE a.id IN ({}) ORDER BY p.uid)))) FROM (SELECT *,{} project FROM ({})) w WHERE {chosen} AND {only} ORDER BY title,uid {}",
-      carriers("w.id"), q(project), entries(project), page.sql()?))
+        (SELECT p.uid,substr(p.title,1,{TITLE}) title,d.digest,d.size FROM attachment a JOIN document d USING(digest) JOIN current p ON p.id=a.id
+         WHERE a.id IN ({carriers}) ORDER BY p.uid LIMIT {PDFS} OFFSET {})))", within(from, 0, 1_000_000)?)
+    } else {
+        // Revisions never change, so these numbers stand for all that an export could show. Both queries see one snapshot.
+        db.query("BEGIN")?;
+        let state = format!("SELECT uid||' '||head||' '||coalesce(sid||' '||shead,'')
+          FROM (SELECT *,{} project FROM ({})) WHERE {only} ORDER BY id", q(project), entries(project));
+        format!("'state','{}'", sha256(db.query_within(&state, usize::MAX)?.join("\n").as_bytes()))
+    };
+    db.query(&format!("SELECT json_object('uid',uid,'revision',head,'origin',origin,'key',{own},
+      'entry',json(CASE WHEN suid IS NOT NULL THEN json_object('uid',suid,'revision',shead) END),'csl',json(csl),{more}) FROM (SELECT *,{} project FROM ({})) w WHERE {chosen} AND {only} ORDER BY title,uid {}",
+      q(project), entries(project), page.sql()?))
 }
 
 /// What makes two entries the same work.
@@ -410,8 +476,8 @@ impl Entry {
         Ok(rows.iter().map(|row| {
             let mut parts = row.split('\n').map(String::from);
             let mut next = || parts.next().unwrap_or_default();
-            let (uid, doi, key, year, apart) = (next(), next(), next().to_lowercase(), next(), next());
-            let title = next().chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+            let (uid, doi, key, year, apart) = (next(), nfc(&next()).into_owned(), next().to_lowercase(), next(), next());
+            let title = nfc(&next()).chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
             Entry { uid, doi, key, year, apart, title }
         }).collect())
     }
@@ -436,7 +502,7 @@ impl Entry {
 /// The revision before the one just added.
 const PREVIOUS: &str = "input JOIN record r ON r.uid=j->>'uid' JOIN revision v ON v.id=r.id AND v.n=r.head-1";
 /// The works that the previous revision was linked to.
-const LINKED: &str = "SELECT e.dst FROM edge e JOIN record d ON d.id=e.dst WHERE e.src=r.id AND e.sn=r.head-1 AND e.rel='context' AND d.kind='work'";
+const LINKED: &str = "SELECT e.dst FROM edge e JOIN record d ON d.id=e.dst WHERE e.src=r.id AND e.sn=r.head-1 AND e.rel='context' AND d.kind='work' AND d.project=r.project";
 
 /// Holds an ordinary write to the same rules where it touches an entry or an attachment, so that none can be made
 /// twice, lost or moved to another work by it. Retries of earlier writes do not come here.
@@ -463,21 +529,132 @@ fn usable(key: &str) -> String {
     format!("(typeof({key})='text' AND length({key}) BETWEEN 1 AND 200 AND {key} NOT GLOB '*[^A-Za-z0-9_:.+/@!?*&;|-]*'
       AND NOT (length({key})=36 AND lower({key}) GLOB 'rkb-*' AND lower(substr({key},5)) NOT GLOB '*[^0-9a-f]*'))")
 }
+/// The zeros of the decimal digits of Unicode 15.0. Each has the other nine after it. Python reads them all in a date.
+const ZEROS: [u32; 68] = [
+    0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6,
+    0xd66, 0xde6, 0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80,
+    0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0,
+    0xff10, 0x104a0, 0x10d30, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0, 0x11650, 0x116c0,
+    0x11730, 0x118e0, 0x11950, 0x11c50, 0x11d50, 0x11da0, 0x11f50, 0x16a60, 0x16ac0, 0x16b50, 0x1d7ce, 0x1d7d8,
+    0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e950, 0x1fbf0,
+];
+/// Whether Python can read and write again every number in this JSON text, and all that is nested in it.
+fn readable(json: &str) -> bool {
+    let (mut depth, mut rest) = (0, json.as_bytes());
+    while let Some((first, after)) = rest.split_first() {
+        rest = after;
+        match first {
+            b'"' => while let Some((c, after)) = rest.split_first() {
+                rest = if *c == b'\\' { &after[1..] } else { after };
+                if *c == b'"' {
+                    break;
+                }
+            },
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth -= 1,
+            b'-' | b'0'..=b'9' => {
+                let end = rest.iter().position(|b| !b"0123456789+-.eE".contains(b)).unwrap_or(rest.len());
+                let (more, after) = rest.split_at(end);
+                let whole = more.iter().all(u8::is_ascii_digit);
+                let digits = more.len() + usize::from(*first != b'-');
+                let text = format!("{}{}", *first as char, std::str::from_utf8(more).unwrap_or_default());
+                let fine = if whole { digits <= 4300 } else { text.parse::<f64>().is_ok_and(f64::is_finite) };
+                if !fine {
+                    return false;
+                }
+                rest = after;
+            }
+            _ => {}
+        }
+        if depth > 400 {
+            return false;
+        }
+    }
+    true
+}
+/// Whether the item in `input` has the form in which `rkb-mcp` stores one, whoever wrote it. So every entry can be
+/// exported, and equal text is equal.
+fn normal(db: &Db) -> Result<bool> {
+    let shaped = db.one("SELECT NOT EXISTS (SELECT 1 FROM json_each(j,'$.body.csl') WHERE CASE
+        WHEN key='id' THEN 1
+        WHEN key IN ('type','title','container-title','publisher','abstract','DOI','URL','citation-key') THEN type!='text'
+        WHEN key IN ('volume','issue','page') THEN type NOT IN ('text','integer','real')
+        WHEN key='author' THEN type!='array'
+        WHEN key='issued' THEN type!='object' ELSE 0 END)
+      AND NOT EXISTS (SELECT 1 FROM json_each(j,'$.body.csl.author') a WHERE a.type!='object' OR EXISTS
+        (SELECT 1 FROM json_each(CASE a.type WHEN 'object' THEN a.value ELSE '{}' END) WHERE type!='text' AND
+         key IN ('family','given','literal','suffix','dropping-particle','non-dropping-particle')))
+      AND coalesce(json_type(j,'$.body.csl.issued.\"date-parts\"')='array'
+        AND json_array_length(j,'$.body.csl.issued.\"date-parts\"') BETWEEN 1 AND 2,
+        json_type(j,'$.body.csl.issued.\"date-parts\"') IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM json_each(j,'$.body.csl.issued.\"date-parts\"') d WHERE d.type!='array'
+        OR json_array_length(j,d.fullkey) NOT BETWEEN 1 AND 3 OR EXISTS
+        (SELECT 1 FROM json_each(CASE d.type WHEN 'array' THEN d.value ELSE '[]' END) WHERE type!='integer' OR NOT
+         CASE key WHEN 0 THEN value BETWEEN -9999 AND 9999 AND value!=0 WHEN 1 THEN value BETWEEN 1 AND 16
+         ELSE value BETWEEN 1 AND 31 END)) FROM input")?;
+    if shaped != "1" {
+        return Ok(false);
+    }
+    if !readable(&db.one("SELECT j->'$.body.csl' FROM input")?) {
+        return Ok(false);
+    }
+    // As Python sees them.
+    let space = |c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c);
+    let blank = |text: &str| text.chars().all(space);
+    let digits = |x: &str| x.bytes().all(|b| b.is_ascii_digit());
+    let doi = |x: &str| {
+        let Some((lead, rest)) = x.strip_prefix("10.").and_then(|x| x.split_once('/')) else {
+            return false;
+        };
+        let mut parts = lead.split('.');
+        parts.next().is_some_and(|x| (4..=9).contains(&x.len()) && digits(x))
+            && parts.all(|x| !x.is_empty() && digits(x))
+            && !rest.is_empty() && !x.contains(space) && !x.bytes().any(|b| b.is_ascii_uppercase())
+    };
+    let link = |x: &str| {
+        let (scheme, rest) = x.split_once("://").unwrap_or_default();
+        ["http", "https"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) && !rest.is_empty() && !x.contains(space)
+    };
+    let fields = db.query("SELECT key||char(10)||atom FROM input,json_each(j,'$.body.csl') WHERE key IN
+        ('type','title','container-title','publisher','abstract','DOI','URL','citation-key')")?;
+    let fine = fields.iter().filter_map(|row| row.split_once('\n')).all(|(key, x)| match key {
+        "type" => x.starts_with(|c: char| c.is_ascii_lowercase()) && x.chars().all(|c| c.is_ascii_lowercase() || "_-".contains(c)),
+        "DOI" => doi(x),
+        "URL" => link(x),
+        _ => !blank(x),
+    });
+    let names = db.query("SELECT coalesce(nullif(value->>'family',''),value->>'literal','')
+        FROM input,json_each(j,'$.body.csl.author')")?;
+    // A date in words is kept, but not one that has a place in date-parts.
+    let words = db.query("SELECT coalesce(j->>'$.body.csl.issued.raw',j->>'$.body.csl.issued.literal','') FROM input
+        WHERE json_type(j,'$.body.csl.issued.\"date-parts\"') IS NULL")?;
+    let date = |text: &String| {
+        let digit = |c: char| ZEROS.iter().any(|zero| (*zero..zero + 10).contains(&(c as u32)));
+        let parts: Vec<_> = text.trim_matches(space).split('-').map(|x| (x.chars().count(), x.chars().all(digit))).collect();
+        parts.len() <= 3 && parts.iter().enumerate().all(|(i, (count, digits))| {
+            *digits && if i == 0 { *count == 4 } else { (1..=2).contains(count) }
+        })
+    };
+    // rkb_cite may leave a DOI in another form, and a retry must stay the same. It is composed where it is compared.
+    let texts = "FROM input,json_tree(j,'$.body.csl') WHERE fullkey!='$.body.csl.DOI' AND";
+    let texts = db.query(&format!("SELECT atom {texts} type='text' UNION ALL SELECT key {texts} typeof(key)='text'"))?;
+    Ok(fine && !names.iter().any(|x| blank(x)) && !words.iter().any(date) && texts.iter().all(|x| nfc(x) == *x))
+}
 /// Holds the record in `input`, already added, to the rules for an entry, and refuses a second one for the same work.
 pub fn cite(db: &Db) -> Result<()> {
     let valid = db.one(&format!(
         "SELECT coalesce((j->>'kind') IN ('work','note') AND json_type(j,'$.body.csl')='object'
       AND NOT EXISTS (SELECT 1 FROM json_each(j,'$.body') WHERE key NOT IN ('csl','distinct_from'))
       AND coalesce(json_type(j,'$.body.distinct_from'),'array')='array'
+      AND NOT EXISTS (SELECT 1 FROM json_each(j,'$.body.distinct_from') WHERE type!='text' OR length(atom)!=32
+        OR atom GLOB '*[^0-9a-f]*')
       AND json_type(j,'$.body.csl.type')='text' AND json_type(j,'$.body.csl.title')='text'
       AND j->>'$.body.csl.title'=j->>'title'
-      AND (json_type(j,'$.body.csl.DOI') IS NULL OR (json_type(j,'$.body.csl.DOI')='text'
-        AND j->>'$.body.csl.DOI' GLOB '10.[0-9]*/?*' AND j->>'$.body.csl.DOI'={}))
       AND (json_type(j,'$.body.csl.\"citation-key\"') IS NULL OR {})
       AND (j->>'kind'='work' OR (SELECT count(*)=1 AND min(rel='context' AND dk='work') FROM pins)),0) FROM input",
-        doi("(j->>'$.body.csl.DOI')"), usable("(j->>'$.body.csl.\"citation-key\"')")
+        usable("(j->>'$.body.csl.\"citation-key\"')")
     ))?;
-    if valid != "1" {
+    if valid != "1" || !normal(db)? {
         return Err("invalid entry".into());
     }
     // Its own PDF would come along to the work, past the rules for attachments.

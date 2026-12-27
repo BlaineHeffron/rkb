@@ -34,7 +34,8 @@ rkb [--store DIR] [--project SLUG [--allow-write]] COMMAND
   search PROJECT PHRASE [KIND|-] [LIMIT] [OFFSET]
   list PROJECT KIND|- [LIMIT] [OFFSET]
   show UID [REVISION] | history UID | links UID [LIMIT] [OFFSET]
-  bib PROJECT UID|DOI|KEY|PHRASE|- [LIMIT] [OFFSET] | pdf UID [OFFSET]
+  bib PROJECT UID|DOI|KEY|PHRASE|- [LIMIT] [OFFSET] [PDF_OFFSET] | pdf UID [OFFSET]
+  entries PROJECT UID|DOI|KEY|PHRASE|- [LIMIT] [OFFSET]  (as bib, for an export)
   write REQUEST_ID  (one JSON object on standard input)
   inbox [OFFSET] | cite REQUEST_ID | attach REQUEST_ID  (only with --allow-write; the last two as write)
 --project limits any command except init, doctor and write to one existing project
@@ -158,7 +159,7 @@ As for `rkb_write`, repeat the same call with the same `request_id` when an answ
   them, dates as numbers, and text in one Unicode form (NFC). `id` is not stored: if it looks like a citation key and there is no
   `citation-key`, it becomes that. An export has the citation key as `id`, or else `rkb-` and the UID. A key may have ASCII
   letters, digits and `_:.+/@!?*&;|-`, but not that form. If imported works share a key or have an unusable one, they are
-  exported without it, and the export says so.
+  exported without it, and the export says so. An `id` in an older record was never checked as a key, so an export leaves it out.
 - **Editing.** Give the whole new entry, with `uid` and `expected` from `entry` in `rkb_bib`. This adds a revision.
   `CONFLICT` means that someone else was first. Links from the PDF and from other records then count as stale until they
   are renewed, but the PDF stays attached.
@@ -170,15 +171,21 @@ As for `rkb_write`, repeat the same call with the same `request_id` when an answ
   exported with their title, and a DOI or URL if `body` has one under that name. To describe one, call `rkb_cite` with
   `about`, its UID and revision. The entry is then kept in a note linked to the work, which itself stays as it was.
   Repeat `about` when you edit such an entry. It cannot be moved to another work.
-- **With `rkb_write`** the same rules hold: a work with `csl` in its `body` is an entry, and cannot be a duplicate or stop
-  being one. Such records from earlier versions stay readable, and their retries still give the original receipt.
+- **With `rkb_write`, the queue or the command line** the same rules hold: a work with `csl` in its `body` is an entry, and
+  cannot be a duplicate or stop being one. These ways do not tidy an entry as `rkb_cite` does. They answer `invalid entry`
+  unless it is as `rkb_cite` stores it: text in NFC, without `id` and empty or `null` fields, authors and other fields of
+  the types above, dates as whole numbers in `date-parts`, a DOI in lower case without a link, and only numbers that
+  `rkb-mcp` can read. Lists and objects may be nested 400 deep. Such records from earlier versions stay readable, count as
+  duplicates in the same way, and their retries still give the original receipt.
 
 ### PDFs
 
-- A PDF has at most 64 MiB, must begin with a version, and must end with the place of its cross-reference table, which must
-  be there. RKB does not check its pages, read its text or search it.
+- A PDF has at most 64 MiB, must begin with a version, and must end with the place of its cross-reference table or stream,
+  which must be there and have the right form. RKB does not check its pages, read its text or search it.
 - The same bytes are stored once, however many works or projects use them. The same PDF cannot be attached to one work
   twice. Whether another project has it is not shown.
+- `rkb_bib` lists at most 20 PDFs of each work, with titles cut to 200 characters, and their number as `pdf_count`. Use
+  `pdf_offset` to see the others, and `rkb_show` for a whole title.
 - Links, hard links, special files and names that begin with a dot are refused. So is a file that has changed since
   `rkb_inbox` showed it.
 - An attachment is a note with a `context` link to its work. To correct its title, or to move it to another work, revise it
@@ -194,12 +201,14 @@ rkb-bib import my-library-1 library.json -- --socket "$RUN/queue.sock" --project
 rkb-bib export bibtex -- --socket "$RUN/queue.sock" --project demo > demo.bib
 ```
 
-A bibliography of any length works, because both send it in parts. One item can have about 0.5 MiB: its record is limited to
+A bibliography of any length works, because both send it in parts. If an entry changes between two parts of an export,
+`rkb-bib` stops with exit status 1 and writes nothing to standard output: run it again. Other records and PDFs may change
+meanwhile. An agent that puts pages of `rkb_export` together must check that all have the same `state`. One item can have about 0.5 MiB: its record is limited to
 1 MiB and holds an abstract twice, once to be searched. With
 `rkb_import` and `rkb_export` themselves, an agent must use fewer items or a smaller `limit` when a request exceeds 8 MiB
 or a result of the queue 2 MiB.
 
-The import prints one line for each item. Refused ones do not stop it, but make the exit status 1. Existing
+The import prints one line for each item. Refused ones, whatever is wrong with them, do not stop it, but make the exit status 1. Existing
 entries are never changed. To retry, use the same request ID and the same file. BibTeX is only exported, and holds the
 common fields. CSL-JSON keeps everything.
 
@@ -425,9 +434,10 @@ client:  the query, of at most 4096 bytes, and nothing after it
 service: rows  SIZE, then exactly SIZE bytes: what `rkb` would print. Then closes the connection
 ```
 
-A query is one of these, with every argument given and a NUL byte between them: `projects`,
+A query is one of these, with every argument given, except perhaps `PDF_OFFSET`, and a NUL byte between them: `projects`,
 `search PROJECT PHRASE KIND|- LIMIT OFFSET`, `list PROJECT KIND|- LIMIT OFFSET`, `show UID`, `links UID LIMIT OFFSET`,
-`bib PROJECT FIND|- LIMIT OFFSET`, `pdf UID OFFSET` for up to 512 KiB of a document as hex, or, with `ACCESS` `write`,
+`bib PROJECT FIND|- LIMIT OFFSET [PDF_OFFSET]`, `entries PROJECT FIND|- LIMIT OFFSET`, which has the `state` of the
+bibliography in place of PDFs, `pdf UID OFFSET` for up to 512 KiB of a document as hex, or, with `ACCESS` `write`,
 `inbox OFFSET`. It sees only the project in the header. With `ACCESS` `write`, `projects` also proves that a write could start. In place
 of `rows`, the service may answer `refused` or `not_run`, on one line as below.
 

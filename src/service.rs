@@ -687,7 +687,14 @@ fn parse_query(text: &str) -> crate::Result<Query<'_>> {
         },
         ["show", uid] => Query::Show { uid, revision: None },
         ["links", uid, limit, offset] => Query::Links { uid, page: page(limit, offset)? },
-        ["bib", project, find, limit, offset] => Query::Bib {
+        // The last argument came later, so it may be missing.
+        ["bib", project, find, limit, offset, ref pdfs @ ..] if pdfs.len() < 2 => Query::Bib {
+            project,
+            find: Some(find).filter(|f| *f != "-"),
+            page: page(limit, offset)?,
+            pdfs: pdfs.first().map_or(Ok(0), |x| number(x))?,
+        },
+        ["entries", project, find, limit, offset] => Query::Entries {
             project,
             find: Some(find).filter(|f| *f != "-"),
             page: page(limit, offset)?,

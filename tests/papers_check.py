@@ -215,7 +215,7 @@ with tempfile.TemporaryDirectory() as name:
     note = twice("attach", request_id="pdf-1", work=work, name="alpha.pdf", sha256=sha(ALPHA))
     row = reader.one("10.5555/DEMO.1")
     assert row == dict(uid=work["uid"], revision=1, origin="local", key="zeta2021drift", entry=work, csl=ENTRY,
-                       pdfs=[dict(uid=note["uid"], title="alpha.pdf", sha256=sha(ALPHA), size=len(ALPHA))])
+                       pdf_count=1, pdfs=[dict(uid=note["uid"], title="alpha.pdf", sha256=sha(ALPHA), size=len(ALPHA))])
     assert [a.get("family") for a in row["csl"]["author"]] == ["Zeta", "Alpha", None]
     for find in (work["uid"], "zeta2021drift", "https://doi.org/10.5555/demo.1", "quokka calibration", "Alpha, Bo", "doi:10.5555/demo.1"):
         assert reader.bib(find) == [row], find
@@ -588,6 +588,225 @@ with tempfile.TemporaryDirectory() as name:
     assert tool("rkb-bib", "export", "csl-json", "--", *through).count('"id": "heavy') == 12
     service.stop()
     print("PASS direct mode, backup, restore, split and file exchange: same entries, PDFs and receipts")
+
+    def new(name):
+        home = tmp / name
+        cli("init", home=home)
+        for slug in ("demo", "other", "shelf"):
+            cli("write", "seed-" + slug, data=json.dumps(dict(project=slug, kind="question", title="seed", text="seed")).encode(), home=home)
+            (home / "inbox" / slug).mkdir(parents=True)
+        return home
+
+    def legacy(home, *items):
+        """Works as an import or an earlier version may have left them, past every rule for entries."""
+        db = sqlite3.connect(home / "store.db", isolation_level=None)
+        db.execute("begin")
+        uids = []
+        for item in items:
+            number = db.execute("insert into record(project,kind,origin,external) values('demo','work','zotero',?)", (os.urandom(8).hex(),)).lastrowid
+            db.execute("insert into revision(id,n,title,text,body) values(?,1,?,'x',?)", (number, item["title"], json.dumps({"csl": item})))
+            uids += db.execute("select uid from record where id=?", (number,)).fetchone()
+        db.execute("commit")
+        db.close()
+        return uids
+
+    # A damaged store links records of two projects in both directions. Neither side shows, or is held to, the other.
+    crossed = new("crossed")
+    near, far = scoped("demo", home=crossed), scoped("other", home=crossed)
+    foreign = paper("of another project")
+    (crossed / "inbox" / "other" / "f.pdf").write_bytes(foreign)
+    bare = near.call("write", request_id="1", record=dict(kind="work", title="Bare", text="x"))[0]
+    own = near.call("cite", request_id="2", entry=dict(title="Own", DOI="10.5555/own"))[0]
+    there = far.call("write", request_id="1", record=dict(kind="work", title="There", text="x"))[0]
+    carrier = far.call("attach", request_id="2", work=there, name="f.pdf", sha256=sha(foreign))[0]
+    teller = far.call("cite", request_id="3", entry=dict(title="Foreign words", DOI="10.5555/foreign"), about=there)[0]
+    before = near.bib(), [near.raw("export", project="demo", format=form) for form in ("csl-json", "bibtex")]
+    beyond = far.bib(slug="other")
+    db = sqlite3.connect(crossed / "store.db")
+    db.execute("drop trigger same_project")
+    for src, dst in ((carrier, bare), (carrier, own), (teller, bare), (teller, own), (own, there)):
+        db.execute("insert into edge(src,sn,rel,dst,dn) select a.id,1,'context',b.id,1 from record a,record b where a.uid=? and b.uid=?",
+                   (src["uid"], dst["uid"]))
+    db.commit()
+    db.close()
+    assert before == (near.bib(), [near.raw("export", project="demo", format=form) for form in ("csl-json", "bibtex")])
+    assert far.bib(slug="other") == beyond and near.bib("foreign words") == near.bib("10.5555/foreign") == []
+    assert near.call("pdf", uid=carrier["uid"]) == [] and near.call("links", uid=bare["uid"]) == []
+    (crossed / "inbox" / "demo" / "f.pdf").write_bytes(foreign)
+    assert near.call("inbox")[0]["works"] == [] and far.call("inbox")[0]["works"] == [there["uid"]]
+    assert near.call("attach", request_id="3", work=bare, name="f.pdf", sha256=sha(foreign))[0]["revision"] == 1
+    assert near.call("inbox")[0]["works"] == [bare["uid"]] and near.one(bare["uid"])["pdf_count"] == 1
+    assert near.call("cite", request_id="4", entry=dict(title="Bare"), about=bare)[0]["revision"] == 1
+
+    # One set of rules for entries, whether they come from the CLI, directly or through the queue.
+    strict = new("strict")
+    ancient = dict(kind="work", title="Cafe\u0301 of old", text="x", body={"csl": dict(type="book", title="Cafe\u0301 of old", author="A. Body")})
+    db = sqlite3.connect(strict / "store.db", isolation_level=None)
+    db.execute("begin")
+    number = db.execute("insert into record(project,kind,origin) values('demo','work','local')").lastrowid
+    db.execute("insert into revision(id,n,title,text,body) values(?,1,?,?,?)", (number, ancient["title"], "x", json.dumps(ancient["body"])))
+    db.execute("insert into receipt values(?,?,?,1)", (b"4:demoancient", json.dumps(ancient, ensure_ascii=False, sort_keys=True), number))
+    db.execute("commit")
+    kept = db.execute("select uid from record where id=?", (number,)).fetchone()[0]
+    db.close()
+    service = Queue(strict)
+    ways = [scoped("demo", home=strict), scoped("demo", socket=True)]
+
+    def everywhere(csl, text, title=None):
+        record = dict(kind="work", title=title or csl.get("title", "x"), text="x", body={"csl": csl})
+        assert cli("write", "bad", data=json.dumps(dict(record, project="demo")).encode(), ok=False, home=strict) == f"rkb: {text}\n", csl
+        for way in ways:
+            # rkb-mcp itself refuses blank text and numbers that it cannot read.
+            assert way.call("write", request_id="bad", record=record) in (text, -32602), csl
+
+    cafe = ways[0].call("cite", request_id="cafe", entry=dict(title="Cafe\u0301", type="book"))[0]
+    everywhere(dict(type="book", title="Caf\u00e9"), f"DUPLICATE title: {cafe['uid']}")
+    good = dict(type="book", title="Good")
+    for csl in (dict(good, title="Cafe\u0301"), dict(good, publisher="Cafe\u0301"), dict(good, custom=[{"e\u0301": 1}]), dict(good, title="\u212b"),
+                dict(good, title="\u1112\u1161\u11ab"), dict(good, title="a\u0301\u0323"), dict(good, author="A. Body"), dict(good, author=["A"]),
+                dict(good, author=[{}]), dict(good, author=[{"given": "A"}]), dict(good, author=[{"family": " \u00a0", "literal": "x"}]),
+                dict(good, author=[{"family": "A", "given": 4}]), dict(good, author=[{"family": "A", "suffix": None}]), dict(good, id="good"),
+                dict(good, title="\u00a0"), dict(good, publisher=5), dict(good, publisher=""), dict(good, volume=[1]), dict(good, page=True),
+                dict(good, type="Book"), dict(good, type="a b"), dict(good, type=""), dict(good, URL="file:///x"), dict(good, URL="https://"),
+                dict(good, URL="https://a b"), *(dict(good, DOI=x) for x in ("10.5/x", "10.5555/", "10.5555/a b", "10.5555./a", "10.5555/A", "x10.5555/a")),
+                *(dict(good, issued=x) for x in ("2020", {"raw": "2020"}, {"raw": "\uff12\uff10\uff12\uff10-40"}, {"literal": " 2020-40"}, {"raw": 2020}, {"date-parts": []}, {"date-parts": [2020]},
+                  {"date-parts": [[]]}, {"date-parts": [["2020"]]}, {"date-parts": [[0]]}, {"date-parts": [[2020, 17]]}, {"date-parts": [[2020, 1, 32]]},
+                  {"date-parts": [[2020, 1, 1, 1]]}, {"date-parts": [[1], [2], [3]]}, {"date-parts": None}))):
+        everywhere(csl, "invalid entry")
+    # Numbers that Python could not read or write again would make an entry that cannot be exported.
+    for value, text in (("1e999", "invalid entry"), ("-1e999", "invalid entry"), ("1" * 4301, "invalid entry"), ("[" * 401 + "]" * 401, "invalid entry"),
+                        (r'[1.7e308,-1e-999,"1e999 \\","\"[",-%s]' % ("1" * 4300), None)):
+        for field in ("volume", "custom") if text else ("custom",):
+            raw = '{"kind":"work","title":"Numbers","text":"x","body":{"csl":{"type":"book","title":"Numbers","%s":%s}}}' % (field, value)
+            found = cli("--project", "demo", "--allow-write", "write", "numbers", data=raw.encode(), ok=not text, home=strict)
+            assert text is None or found == f"rkb: {text}\n", (field, value[:20])
+    text, report = exported(ways[1], "csl-json", find="Numbers")
+    assert not report["skipped"] and json.loads(text)[0]["custom"][1:] == [0, "1e999 \\", '"[', -int("1" * 4300)]
+    # All that rkb_cite makes of an entry passes, also where one form in Unicode needs more than one mark.
+    for i, entry in enumerate((dict(title="p\u0304p at x\u0302", author=[{"family": "", "literal": "G"}, {"family": "A", "note": 5}]),
+                               dict(title="a\u0301\u0323 \u1112\u1161\u11ab \ufa19 \u0958 c\u0301\u0327", issued={"literal": "circa 1900", "season": 1}),
+                               dict(title="Fields", volume=1.5, issue=2, page="1-2", issued={"date-parts": [[-300], [1999, "12", 31]]}, note=None),
+                               dict(title="Wide", issued={"raw": "\uff12\uff10\uff12\uff10"}), dict(title="Superscript", issued={"raw": "\u00b2\u2070\u00b2\u2070"}),
+                               dict(title="Capital", DOI="10.5555.12/H\u0331", URL="HTTPS://example.invalid/\u00e9"))):
+        (row,) = ways[i % 2].call("cite", request_id=f"fine-{i}", entry=entry)
+        (seen,) = ways[0].bib(row["uid"])
+        csl = seen["csl"]
+        again = dict(kind="work", title=csl["title"], text="again", body={"csl": csl}, uid=row["uid"], expected=1)
+        assert ways[1].call("write", request_id=f"again-{i}", record=again) == [dict(row, revision=2)]
+    # A DOI that composes only in small letters is stored as ever, so that retries stay the same, but counts as one.
+    assert ways[0].one("Capital")["csl"]["DOI"] == "10.5555.12/h\u0331" and ways[0].one("Wide")["csl"]["issued"] == {"date-parts": [[2020]]}
+    everywhere(dict(type="book", title="Small", DOI="10.5555.12/\u1e96"), f"DUPLICATE DOI: {ways[0].one('Capital')['uid']}")
+    # What was stored before still answers its own request, and counts as the same work.
+    for way in ways:
+        assert way.call("write", request_id="ancient", record=ancient) == [dict(uid=kept, revision=1)]
+        assert way.call("cite", request_id="bad", entry=dict(title="Caf\u00e9 of old")).startswith(f"DUPLICATE title: {kept}")
+    service.stop()
+    print("PASS damaged links between projects, and one set of rules for entries on every path")
+
+    # An id in an older record was never checked as a key. An export does not make it one.
+    ids = new("ids")
+    asked = scoped("demo", home=ids)
+    owner = asked.call("cite", request_id="1", entry=dict(title="Owner", **{"citation-key": "smith2020"}))[0]["uid"]
+    book = dict(type="book")
+    loose = legacy(ids, dict(book, title="One", id="smith2020"), dict(book, title="Two", id="Smith2020"), dict(book, title="Three", id="alone"),
+                   dict(book, title="Four", id="same", author=[dict(family="Doe", suffix="Jr."), dict(family="Roe", suffix="Sr.", given="A")]),
+                   dict(book, title="Five", id="same", issued={"date-parts": [[2020]]}))
+    out = json.loads(tool("rkb-bib", "export", "csl-json", "--", "--project", "demo", home=ids))
+    assert {x["id"] for x in out} == {"smith2020", *("rkb-" + uid for uid in loose)}
+    assert [x["title"] for x in out if "citation-key" in x] == ["Owner"]
+    text = tool("rkb-bib", "export", "bibtex", "--", "--project", "demo", home=ids)
+    assert len(set(re.findall(r"^@\w+\{(.*),$", text, re.M))) == 6 and "author = {Doe, Jr., {} and Roe, Sr., A}" in text
+    (tmp / "ids.json").write_text(json.dumps(out))
+    moved = new("moved")
+    assert tool("rkb-bib", "import", "ids", tmp / "ids.json", "--", "--project", "demo", "--allow-write", home=moved).count('"revision": 1') == 6
+    assert known(json.loads(tool("rkb-bib", "export", "csl-json", "--", "--project", "demo", home=moved))) == known(out)
+    # One item or record that is no use does not stop the others.
+    mixed = scoped("demo", home=moved).call("import", request_id="mixed", items=[1, None, dict(title="Item A"), ["x"]])
+    assert [r.get("error", "") for r in mixed] == ["Invalid entry: not a CSL-JSON item"] * 2 + ["", "Invalid entry: not a CSL-JSON item"]
+    (tmp / "mixed.json").write_text(json.dumps([7, dict(title="\ud800"), dict(title="Item B", x=float("nan")), dict(title="Item C")]))
+    said = tool("rkb-bib", "import", "mixed-2", tmp / "mixed.json", "--", "--project", "demo", "--allow-write", status=1, home=moved)
+    assert ["error" in json.loads(x) for x in said.splitlines()] == [True, True, True, False]
+    db = sqlite3.connect(moved / "store.db")
+    for i, value in enumerate(("1" * 5000, "1e999")):
+        db.execute("insert into record(project,kind,origin,external) values('demo','work','zotero',?)", (f"n{i}",))
+        db.execute("insert into revision(id,n,title,text,body) values(last_insert_rowid(),1,?,'x',?)",
+                   (f"Number {i}", '{"csl":{"type":"book","title":"Number","volume":%s}}' % value))
+    db.commit()
+    db.close()
+    _, report = exported(scoped("demo", home=moved), "csl-json", limit=50)
+    assert report["entries"] == 8 and len(report["skipped"]) == 2
+
+    # A work with many PDFs, and with very long titles for them, can still be found, listed in full and exported.
+    crowd = new("crowd")
+    service = Queue(crowd)
+    host, guest = scoped("demo", socket=True), scoped("demo", write=False, socket=True)
+    full = host.call("cite", request_id="1", entry=dict(title="Crowded", DOI="10.5555/crowd"))[0]
+    notes = []
+    for i in range(23):
+        data = paper(f"copy {i}")
+        if i < 4:  # around the end of a part and of a block of the digest
+            size = (1 << 16) + (-9, -8, 0, 1 << 16)[i]
+            data = paper("", 2 * size - 600 - len(paper("", size - 600)))
+            assert len(data) == size
+        (crowd / "inbox" / "demo" / "c.pdf").write_bytes(data)
+        assert host.call("inbox")[0]["sha256"] == sha(data)
+        notes += host.call("attach", request_id=f"pdf-{i}", work=full, name="c.pdf", sha256=sha(data))
+    long = "\u6e2c" * 250_000
+    for i, note in enumerate(notes[:3]):
+        assert host.call("write", request_id=f"long-{i}", record=dict(kind="note", title=long, text="x", uid=note["uid"], expected=1,
+                                                                      pins=[dict(full, rel="context")]))[0]["revision"] == 2
+    for find in ("-", full["uid"], "10.5555/crowd"):
+        row, rest = guest.bib(find, limit=1)[0], guest.bib(find, limit=1, pdf_offset=20)[0]
+        assert row["pdf_count"] == rest["pdf_count"] == 23 and (len(row["pdfs"]), len(rest["pdfs"])) == (20, 3)
+        assert [p["uid"] for p in row["pdfs"] + rest["pdfs"]] == sorted(n["uid"] for n in notes)
+        assert sum(p["title"] == long[:200] for p in row["pdfs"] + rest["pdfs"]) == 3
+    assert guest.call("show", uid=notes[0]["uid"])[0]["title"] == long
+    text, report = exported(guest, "csl-json", limit=1)
+    assert json.loads(text)[0]["title"] == "Crowded" and report["entries"] == 1
+    assert cli("doctor", home=crowd)[0]["documents"] == 23
+    service.stop()
+
+    # An edit between two parts of an export: no file at all, instead of one that has a work twice and lacks another.
+    busy = new("busy")
+    changing = scoped("demo", home=busy)
+    shelf = [r for i in (0, 50) for r in changing.call("import", request_id=f"b-{i}", items=[dict(title=f"Work {i + k:03}") for k in range(50)])]
+    (tmp / "between").mkdir()
+    shutil.copyfile(tools / "rkb-bib", tmp / "between" / "rkb-bib")
+    (tmp / "between" / "rkb-mcp").write_text(f"""#!{sys.executable} -ISB
+import subprocess, sys
+server = subprocess.Popen([{str(tmp / "bin" / "rkb-mcp")!r}, *sys.argv[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+for number, line in enumerate(sys.stdin.buffer):
+    server.stdin.write(line)
+    server.stdin.flush()
+    answer = server.stdout.readline()
+    if number == 0:
+        subprocess.run([{rkb!r}, "--store", {str(busy)!r}, "--project", "demo", "--allow-write", "write", "between"], check=True,
+                       input=open({str(tmp / "between" / "record")!r}, "rb").read(), stdout=subprocess.DEVNULL)
+    sys.stdout.buffer.write(answer)
+    sys.stdout.buffer.flush()
+server.stdin.close()
+""")
+    for name in ("rkb-bib", "rkb-mcp"):
+        (tmp / "between" / name).chmod(0o700)
+
+    def interrupted(form, **record):
+        (tmp / "between" / "record").write_text(json.dumps(dict(dict(kind="work", text="x"), **record)))
+        p = subprocess.run([tmp / "between" / "rkb-bib", "export", form, "--", "--project", "demo"], capture_output=True, text=True,
+                           timeout=PATIENCE, env={"PATH": os.defpath, "RKB_HOME": str(busy)})
+        db = sqlite3.connect(busy / "store.db")
+        db.execute("delete from receipt where cast(request as text)='4:demobetween'")  # so that it can be used again
+        db.commit()
+        db.close()
+        return p.returncode, p.stdout, p.stderr
+
+    aborted = "rkb-bib: the bibliography changed during the export, nothing was written, run it again\n"
+    for revision, (form, title) in enumerate((("csl-json", "Work 999"), ("bibtex", "Work 000")), 1):
+        assert interrupted(form, title=title, body={"csl": dict(type="document", title=title)}, uid=shelf[0]["uid"],
+                           expected=revision) == (1, "", aborted)
+    # What an export does not show may change.
+    code, out, err = interrupted("csl-json", kind="note", title="Aside")
+    assert (code, err) == (0, "") and [x["title"] for x in json.loads(out)] == [f"Work {i:03}" for i in range(100)]
+    print("PASS older ids, unusable items, works with many PDFs, and exports that are whole or not made")
     for server in servers:
         server.process.stdin.close()
         assert server.process.wait(PATIENCE) == 0 and server.process.stderr.read() == b""

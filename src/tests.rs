@@ -431,6 +431,7 @@ fn an_attachment_is_stored_with_its_record_or_not_at_all() {
     let demo = Some("demo");
     committed(t.put(None, "seed", &self::demo("note", "seed", "")));
     let work = committed(t.put(demo, "work", &record("work", "paper", "")));
+    let other = committed(t.put(demo, "other", &record("work", "other paper", "")));
     let inbox = t.dir().join("inbox/demo");
     fs::create_dir_all(&inbox).unwrap();
     let data = paper("one");
@@ -449,6 +450,24 @@ fn an_attachment_is_stored_with_its_record_or_not_at_all() {
     assert_eq!(fs::read(&saved).unwrap(), data);
     let done = committed(attach("a", &input));
     assert_eq!(count(), ["1", "1"]);
+    // A plain write takes the request ID after a commit that failed. It stored the same record, but no PDF.
+    let reused = "request id reused with different data";
+    let taken = t.open(demo).acting(Act::Attach).write_with("taken", &attachment(&other, &digest), |db| {
+        db.query("ROLLBACK")?;
+        committed(t.put(demo, "taken", &attachment(&other, &digest)));
+        Err(fault(5))
+    });
+    assert_eq!(taken, Outcome::Unknown(reused.into()));
+    assert_eq!(attach("taken", &attachment(&other, &digest)), Outcome::Rejected(reused.into()));
+    assert_eq!(count(), ["1", "1"]);
+    // If the commit did store it, or another attachment did, that is found.
+    let found = t.open(demo).acting(Act::Attach).write_with("found", &attachment(&other, &digest), |db| {
+        db.query("COMMIT")?;
+        Err(fault(5))
+    });
+    assert!(matches!(found, Outcome::Replayed(_)));
+    assert_eq!((attach("found", &attachment(&other, &digest)), count()), (found, vec!["1".into(), "2".into()]));
+    t.quiet();
     // A lost reply is settled by the same request, without the inbox.
     fs::remove_dir_all(t.dir().join("inbox")).unwrap();
     assert_eq!(attach("a", &input), Outcome::Replayed(done.clone()));
@@ -519,6 +538,26 @@ fn entries_are_checked_whatever_the_client_sends() {
 }
 
 #[test]
+fn text_is_composed_as_python_does() {
+    for (from, to) in [
+        ("plain \u{e9}", "plain \u{e9}"),
+        ("e\u{301}", "\u{e9}"),
+        ("a\u{301}\u{323}", "\u{1ea1}\u{301}"),
+        ("c\u{301}\u{327}", "\u{1e09}"),
+        ("x\u{302} p\u{304}", "x\u{302} p\u{304}"),
+        ("a\u{5ae}\u{301}\u{300}b", "\u{e1}\u{5ae}\u{300}b"),
+        ("\u{1112}\u{1161}\u{11ab} \u{d558}\u{11ab} \u{d55c}\u{11ab}", "\u{d55c} \u{d55c} \u{d55c}\u{11ab}"),
+        ("\u{212b}\u{fa19}\u{958}", "\u{c5}\u{795e}\u{915}\u{93c}"),
+        ("\u{301}e\u{301}\u{301}", "\u{301}\u{e9}\u{301}"),
+        ("\u{1d157}\u{1d165}", "\u{1d157}\u{1d165}"),
+        ("\u{9c7}\u{9be}\u{9c7}x\u{9be}", "\u{9cb}\u{9c7}x\u{9be}"),
+    ] {
+        assert_eq!(nfc::nfc(from), to);
+        assert_eq!(nfc::nfc(to), to);
+    }
+}
+
+#[test]
 fn only_a_plausible_pdf_is_accepted() {
     let t = Temp::store("frame");
     let demo = Some("demo");
@@ -556,6 +595,14 @@ fn only_a_plausible_pdf_is_accepted() {
         good.replace(&end(&place), &end("99999999999999999999999")),
         good.replace(&end(&place), &end(&format!("{place} more"))),
         good.replace("trailer", "trialer"),
+        good.replace("0 1\n", "0 2\n"),
+        good.replace("0 1\n", "0\n"),
+        good.replace("65535 f", "65535 x"),
+        good.replace("trailer<<", "trailer"),
+        good.replace("0 1\n0000000000 65535 f", "1 some words"),
+        stream.replace("/Type /XRef", "/Type/Font/Note/XRef"),
+        stream.replace("/XRef", "/XRefs"),
+        stream.replace("<</Type", "/Type"),
         good.replace("%%EOF", "%%EO"),
         stream.replace("/XRef", "/Font"),
         stream.replace(" stream\nx\nendstream", ""),
