@@ -396,6 +396,10 @@ pub fn attached(db: &Db, uid: &str) -> Result<bool> {
 fn doi(x: &str) -> String {
     format!("CASE WHEN instr({x},'10.')>0 THEN lower(trim(substr({x},instr({x},'10.')))) END")
 }
+/// The one form in which DOIs are compared. A small letter may compose where its capital does not, and the other way round.
+fn same_doi(text: &str) -> String {
+    nfc(&nfc(text).to_ascii_lowercase()).into_owned()
+}
 /// The notes that describe the work with this row ID.
 fn describing(work: &str) -> String {
     format!("SELECT n.id FROM edge e JOIN current n ON n.id=e.src AND n.head=e.sn WHERE e.dst={work} AND e.rel='context'
@@ -422,6 +426,9 @@ pub fn bibliography(
     (page, pdfs): (&Page, Option<usize>),
     only: &str,
 ) -> Result<Vec<String>> {
+    // Every query here sees one snapshot.
+    db.query("BEGIN")?;
+    let works = format!("(SELECT *,{} project FROM ({}))", q(project), entries(project));
     let chosen = match find {
         None => "1".into(),
         Some(f) if f.trim().is_empty() => return Err("empty phrase".into()),
@@ -429,8 +436,15 @@ pub fn bibliography(
             let phrase = q(&format!("\"{}\"", f.replace('"', "\"\"")));
             let found = format!("(SELECT rowid FROM search WHERE search MATCH {phrase})");
             let f = q(f.trim());
-            format!("(uid={f} OR csl->>'citation-key'={f} OR {}={} OR id IN {found} OR sid IN {found})",
-                doi("(csl->>'DOI')"), doi(&f))
+            let mut same = Vec::new();
+            if let Some(wanted) = db.query(&format!("SELECT doi FROM (SELECT {} doi) WHERE doi IS NOT NULL", doi(&f)))?.first() {
+                let wanted = same_doi(wanted);
+                let all = format!("SELECT id||' '||doi FROM (SELECT id,{} doi FROM {works} WHERE {only}) WHERE doi IS NOT NULL", doi("(csl->>'DOI')"));
+                let all = db.query_within(&all, usize::MAX)?;
+                let found = all.iter().filter_map(|row| row.split_once(' ')).filter(|(_, doi)| same_doi(doi) == wanted);
+                same.extend(found.map(|(id, _)| id.to_owned()));
+            }
+            format!("(uid={f} OR csl->>'citation-key'={f} OR id IN ({}) OR id IN {found} OR sid IN {found})", same.join(","))
         }
     };
     // Imports and earlier versions may have used one key twice, or an unusable one. No work is exported under those.
@@ -445,15 +459,13 @@ pub fn bibliography(
         (SELECT p.uid,substr(p.title,1,{TITLE}) title,d.digest,d.size FROM attachment a JOIN document d USING(digest) JOIN current p ON p.id=a.id
          WHERE a.id IN ({carriers}) ORDER BY p.uid LIMIT {PDFS} OFFSET {})))", within(from, 0, 1_000_000)?)
     } else {
-        // Revisions never change, so these numbers stand for all that an export could show. Both queries see one snapshot.
-        db.query("BEGIN")?;
-        let state = format!("SELECT uid||' '||head||' '||coalesce(sid||' '||shead,'')
-          FROM (SELECT *,{} project FROM ({})) WHERE {only} ORDER BY id", q(project), entries(project));
+        // Revisions never change, so these numbers stand for all that an export could show.
+        let state = format!("SELECT uid||' '||head||' '||coalesce(sid||' '||shead,'') FROM {works} WHERE {only} ORDER BY id");
         format!("'state','{}'", sha256(db.query_within(&state, usize::MAX)?.join("\n").as_bytes()))
     };
     db.query(&format!("SELECT json_object('uid',uid,'revision',head,'origin',origin,'key',{own},
-      'entry',json(CASE WHEN suid IS NOT NULL THEN json_object('uid',suid,'revision',shead) END),'csl',json(csl),{more}) FROM (SELECT *,{} project FROM ({})) w WHERE {chosen} AND {only} ORDER BY title,uid {}",
-      q(project), entries(project), page.sql()?))
+      'entry',json(CASE WHEN suid IS NOT NULL THEN json_object('uid',suid,'revision',shead) END),'csl',json(csl),{more}) FROM {works} w
+      WHERE {chosen} AND {only} ORDER BY title,uid {}", page.sql()?))
 }
 
 /// What makes two entries the same work.
@@ -476,7 +488,7 @@ impl Entry {
         Ok(rows.iter().map(|row| {
             let mut parts = row.split('\n').map(String::from);
             let mut next = || parts.next().unwrap_or_default();
-            let (uid, doi, key, year, apart) = (next(), nfc(&next()).into_owned(), next().to_lowercase(), next(), next());
+            let (uid, doi, key, year, apart) = (next(), same_doi(&next()), next().to_lowercase(), next(), next());
             let title = nfc(&next()).chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
             Entry { uid, doi, key, year, apart, title }
         }).collect())

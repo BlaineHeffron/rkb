@@ -16,6 +16,7 @@ cargo build --release --locked --offline
 python3 -I -B tests/check.py "$PWD/target/release/rkb"
 python3 -I -B tests/split_check.py "$PWD/target/release/rkb"
 python3 -I -B tests/papers_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
+python3 -I -B tests/nfc_table.py --check  # only with Python 3.12, whose Unicode data the table in src/nfc.txt has
 ```
 
 The tests use only synthetic data in temporary directories. To install, copy `target/release/rkb`,
@@ -535,4 +536,5 @@ then wait without limit.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The tables in `src/nfc.txt` and `ZEROS` in `src/papers.rs` come from the Unicode Character Database, copyright
+Unicode, Inc., under the [Unicode License](LICENSE-UNICODE).

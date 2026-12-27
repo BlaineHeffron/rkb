@@ -714,6 +714,25 @@ with tempfile.TemporaryDirectory() as name:
     assert ways[0].one("Capital")["csl"]["DOI"] == "10.5555.12/h\u0331" and ways[0].one("Wide")["csl"]["issued"] == {"date-parts": [[2020]]}
     assert ways[0].one("Listed")["csl"] == {"title": "Listed"}
     everywhere(dict(type="book", title="Small", DOI="10.5555.12/\u1e96"), f"DUPLICATE DOI: {ways[0].one('Capital')['uid']}")
+    # Each spelling finds it, also the one that an export gives, although its text now has neither. So do the filters and pages.
+    capital = ways[0].one("Capital")
+    (imported_doi,) = legacy(strict, dict(type="book", title="By import", DOI="https://doi.org/10.5555.13/\u1e96"))
+    for way in ways:
+        text, _ = exported(way, "csl-json", find=capital["uid"])
+        assert json.loads(text)[0]["DOI"] == "10.5555.12/\u1e96"
+        assert way.call("search", project="demo", phrase="10.5555.12") == []
+        for uid, spellings in ((capital["uid"], ("10.5555.12/\u1e96", "10.5555.12/h\u0331", "10.5555.12/H\u0331", "https://doi.org/10.5555.12/\u1e96")),
+                               (imported_doi, ("10.5555.13/\u1e96", "10.5555.13/h\u0331", "doi:10.5555.13/H\u0331"))):
+            for spelling in spellings:
+                assert [x["uid"] for x in way.bib(spelling)] == [uid] and way.bib(spelling, offset=1) == [], spelling
+                for form in ("csl-json", "bibtex"):
+                    text, report = exported(way, form, find=spelling)
+                    assert report["entries"] == 1 and "rkb-" + uid in text, spelling
+        for other_doi in ("10.5555.12/h", "10.5555.12/\u1e96x", "10.5555.12/", "10.", "10.5555.12/\u1e97"):
+            assert way.bib(other_doi) == [], other_doi
+    elsewhere = scoped("other", home=strict)
+    assert elsewhere.bib("10.5555.12/\u1e96", "other") == []
+    assert cli("--project", "other", "bib", "demo", "10.5555.12/\u1e96", home=strict) == []
     # What was stored before still answers its own request, and counts as the same work.
     for way in ways:
         for i, record in enumerate(ancient):

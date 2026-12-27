@@ -1,6 +1,6 @@
 //! Unicode normalization form C, as `unicodedata.normalize("NFC", ...)` of Python gives it to `rkb-mcp`.
 //!
-//! `nfc.txt` is made from Python's `unicodedata` for Unicode 15.0: every canonical decomposition, with `!` if NFC never
+//! `tests/nfc_table.py` makes `nfc.txt` from Python's `unicodedata` for Unicode 15.0 (data: LICENSE-UNICODE): every canonical decomposition, with `!` if NFC never
 //! composes it again, then the ranges of characters with a combining class. Unicode never changes either for a character
 //! that it has. Later characters are left as they are.
 use std::{borrow::Cow, collections::HashMap, sync::OnceLock};
