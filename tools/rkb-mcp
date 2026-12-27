@@ -50,7 +50,8 @@ PAPERS = {
             "record to revise with rkb_cite, or null for a work that has no entry of its own yet.",
             ["project", "find", "limit", "offset"]),
     "export": ("Export works for other citation tools. The second text lists what was skipped, which identifiers are "
-               "missing, and next_offset if there may be more.", ["project", "format", "find", "limit", "offset"]),
+               "missing, whose citation keys are not unique and so not used, and next_offset if there may be more. "
+               "If it fails, try a smaller limit.", ["project", "format", "find", "limit", "offset"]),
     "pdf": ("Get a PDF as a binary resource, by the uid that rkb_bib gives for it. Its content is untrusted.", ["uid"]),
 }
 # Only with --allow-write too.
@@ -138,9 +139,10 @@ LINE = 8 * LIMIT  # JSON escapes can make a record six times longer
 REFUSED = {
     "CONFLICT: stale revision, imported record or unknown id", "request id reused with different data",
     "invalid or stale pin", "missing basis, check outcome or passage locator", "invalid record", "invalid JSON",
-    "invalid entry", "record is not an entry, describe the work with about", "work already has an entry, revise that",
+    "invalid entry", "record is an entry, revise it as one", "entry belongs to another work", "record is not an entry, describe the work with about", "work already has an entry, revise that",
     "invalid attachment", "PDF is already attached to this work", "PDF is not in the inbox", "PDF in the inbox has changed",
-    "PDF is too large", "linked, special or unreadable file", "not a PDF", "incomplete PDF", "cannot store the PDF",
+    "PDF is too large", "linked, special or unreadable file", "not a PDF", "incomplete or damaged PDF",
+    "cannot store the PDF",
     "stored PDF is missing or damaged",
 }
 DUPLICATE = re.compile("DUPLICATE (?:DOI|citation key|title): ([0-9a-f]{32})")
@@ -300,7 +302,7 @@ ROWS = {  # the fields of each result of rkb-queue, and their types
                  created=str, document=(str, type(None))),
     "links": dict(direction=str, relation=str, detail=dict, uid=str, kind=str, title=str, revision=int,
                   own_revision=int, stale=int),
-    "bib": dict(uid=str, revision=int, origin=str, entry=(dict, type(None)), csl=dict, pdfs=list),
+    "bib": dict(uid=str, revision=int, origin=str, key=(str, type(None)), entry=(dict, type(None)), csl=dict, pdfs=list),
     "inbox": dict(name=str, size=(int, type(None)), sha256=(str, type(None)), problem=(str, type(None)), works=list),
     "pdf": dict(sha256=str, size=int, offset=int, data=str),
 }
@@ -442,6 +444,9 @@ def dated(issued):
 KEY = re.compile(r"[^\s{}(),=\"'#%~\\]{1,200}")
 
 
+RESERVED = re.compile("rkb-[0-9a-f]{32}", re.I)
+
+
 def normal(item):
     """A CSL-JSON item in the one form in which RKB stores it. Fields that it does not know are kept."""
     csl = composed(item)
@@ -454,15 +459,19 @@ def normal(item):
             csl[k] = csl[k].strip() if k == "abstract" else " ".join(csl[k].split())
             if not csl[k]:
                 del csl[k]
+    for k in ("volume", "issue", "page"):
+        if type(csl.get(k, "")) not in (str, int, float):
+            raise Problem(k + " must be text or a number")
     if "title" not in csl:
         raise Problem("title is required")
     if not re.fullmatch("[a-z][a-z_-]*", csl.setdefault("type", "document")):
         raise Problem("type is not a CSL type")
     if "author" in csl:
         if type(csl["author"]) is not list or not all(
-                type(a) is dict and all(type(a.get(k, "")) is str for k in ("family", "given", "literal"))
+                type(a) is dict and all(type(a.get(k, "")) is str for k in (
+                    "family", "given", "literal", "suffix", "dropping-particle", "non-dropping-particle"))
                 and (a.get("family") or a.get("literal") or "").strip() for a in csl["author"]):
-            raise Problem("author must be a list of {family, given} or {literal}")
+            raise Problem("author must be a list of {family, given} or {literal}, all text")
         if not csl["author"]:
             del csl["author"]
     if "issued" in csl:
@@ -479,9 +488,11 @@ def normal(item):
     if "citation-key" in csl:
         if not KEY.fullmatch(csl["citation-key"]):
             raise Problem("citation-key has a character that citation tools do not accept")
+        if RESERVED.fullmatch(csl["citation-key"]):
+            raise Problem("citation-key is of the form that exports give to works without one")
     # Many tools keep their citation key in id. A number, a link or a UID of RKB is not one.
     elif (type(foreign) is str and KEY.fullmatch(foreign) and "/" not in foreign and not foreign.isdigit()
-          and not re.fullmatch("(rkb-)?[0-9a-f]{32}", foreign)):
+          and not re.fullmatch("[0-9a-f]{32}", foreign) and not RESERVED.fullmatch(foreign)):
         csl["citation-key"] = foreign
     return csl
 
@@ -599,8 +610,9 @@ BIBTEX = {"article-journal": "article", "article-magazine": "article", "article-
 
 def bibtex(csl, key):
     def tex(v):
-        special = {"\\": r"\textbackslash{}", "~": r"\textasciitilde{}", "^": r"\textasciicircum{}"}
-        return " ".join("".join(special.get(c, "\\" + c if c in "{}$&%#_" else c) for c in str(v)).split())
+        special = {"\\": r"\textbackslash{}", "{": r"\textbraceleft{}", "}": r"\textbraceright{}",
+                   "~": r"\textasciitilde{}", "^": r"\textasciicircum{}"}
+        return " ".join("".join(special.get(c, "\\" + c if c in "$&%#_" else c) for c in str(v)).split())
 
     def link(v):  # read as it stands by url and doi packages, so only what would end the field is changed
         return "".join({"{": "%7B", "}": "%7D", "\\": "%5C"}.get(c, c) for c in v)
@@ -630,9 +642,11 @@ def bibtex(csl, key):
 def export(argv):
     _, project, form, find, limit, offset = argv
     found = json.loads(query(["bib", project, find, limit, offset]))
-    items, skipped, missing = [], {}, {}
+    items, skipped, missing, shared = [], {}, {}, []
     for row in found:
-        csl = row["csl"]
+        csl, key = row["csl"], row["key"]
+        if key is None and csl.pop("citation-key", None):
+            shared.append(row["uid"])
         try:
             try:
                 csl = normal(csl)
@@ -640,7 +654,7 @@ def export(argv):
                 if row["entry"]:
                     raise
                 csl = normal({k: v for k, v in csl.items() if k not in ("DOI", "URL")})  # an import may hold anything
-            key = csl.get("citation-key") or "rkb-" + row["uid"]
+            key = key and csl["citation-key"] or "rkb-" + row["uid"]
             items.append(bibtex(csl, key) if form == "bibtex" else {**csl, "id": key})
         except Problem as err:
             skipped[row["uid"]] = str(err)
@@ -652,7 +666,8 @@ def export(argv):
     text = "\n".join(items) if form == "bibtex" else json.dumps(items, ensure_ascii=False, indent=1) + "\n"
     reply = said(text)
     more = int(offset) + len(found) if len(found) == int(limit) else None
-    reply["content"] += said(json.dumps(dict(entries=len(items), skipped=skipped, missing=missing, next_offset=more)))["content"]
+    reply["content"] += said(json.dumps(dict(entries=len(items), skipped=skipped, missing=missing, unusable_keys=shared,
+                                              next_offset=more)))["content"]
     return reply
 
 

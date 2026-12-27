@@ -2,7 +2,8 @@
 
 RKB is a small local research store for people and agents. It keeps works, passages, claims and checks as
 immutable revisions, links each claim to the exact revision it rests on, and shows when that evidence has since
-changed. Everything lives in one SQLite database on your machine. The software makes no network connections.
+changed. Records live in one SQLite database on your machine, and PDFs in files beside it. **A copy of the database alone
+is not a backup:** use [`rkb-archive`](#back-up-and-restore). The software makes no network connections.
 
 ## Set up
 
@@ -37,7 +38,8 @@ rkb [--store DIR] [--project SLUG [--allow-write]] COMMAND
   write REQUEST_ID  (one JSON object on standard input)
   inbox [OFFSET] | cite REQUEST_ID | attach REQUEST_ID  (only with --allow-write; the last two as write)
 --project limits any command except init, doctor and write to one existing project
---allow-write also permits write there, without a project field; otherwise it only goes with projects
+--allow-write also permits write there, without a project field; otherwise it only goes with projects,
+  inbox, cite and attach
 ```
 
 Every command prints a JSON array. An unknown UID or `PROJECT` argument gives an empty array, but an unknown
@@ -118,6 +120,9 @@ need the same permissions as `rkb_write`: `--allow-write`, and with the queue al
    cp paper.pdf "$STORE/inbox/demo/"
    ```
 
+   The directory has the project's name, which must consist of ASCII letters, digits, `.`, `_` and `-` and not begin with
+   `.`. Another project has no inbox, and cannot be renamed. The inbox directories may not be links.
+
 2. **The agent** looks at the inbox, and finds out whether the work is there already:
 
    ```json
@@ -141,7 +146,8 @@ need the same permissions as `rkb_write`: `--allow-write`, and with the queue al
 
 4. Anyone who may read finds the work with `rkb_bib`, and gets the PDF with `rkb_pdf` and the attachment's UID.
 5. **You** remove the file from the inbox when you like. RKB never changes or removes it. The stored copy has the same
-   bytes, and a retry no longer needs the inbox.
+   bytes. A retry, with the same `request_id`, never looks at the inbox again. A new attachment of a PDF that the project
+   already has does not need the file either, but if one of that name is there, it is checked and must be the same.
 
 As for `rkb_write`, repeat the same call with the same `request_id` when an answer is lost.
 
@@ -150,7 +156,8 @@ As for `rkb_write`, repeat the same call with the same `request_id` when an answ
 - **Fields.** `title` is required. Authors keep their order. Missing identifiers are simply absent, and `rkb_export`
   lists them for each work. Fields that RKB does not know are kept. DOIs are stored in lower case without a link before
   them, dates as numbers, and text in one Unicode form (NFC). `id` is not stored: if it looks like a citation key and there is no
-  `citation-key`, it becomes that. An export has the citation key as `id`, or else `rkb-` and the UID.
+  `citation-key`, it becomes that. An export has the citation key as `id`, or else `rkb-` and the UID. Keys of that form
+  are refused. If imported works share a key, none is exported under it, and the export says so.
 - **Editing.** Give the whole new entry, with `uid` and `expected` from `entry` in `rkb_bib`. This adds a revision.
   `CONFLICT` means that someone else was first. Links from the PDF and from other records then count as stale until they
   are renewed, but the PDF stays attached.
@@ -161,17 +168,20 @@ As for `rkb_write`, repeat the same call with the same `request_id` when an answ
 - **Imported works, and works written with `rkb_write`,** may have no entry: `entry` is `null`. They are found and
   exported with their title, and a DOI or URL if `body` has one under that name. To describe one, call `rkb_cite` with
   `about`, its UID and revision. The entry is then kept in a note linked to the work, which itself stays as it was.
-  Repeat `about` when you edit such an entry.
+  Repeat `about` when you edit such an entry. It cannot be moved to another work.
+- **With `rkb_write`** the same rules hold: a work with `csl` in its `body` is an entry, and cannot be a duplicate or stop
+  being one. Such records from earlier versions stay readable, and their retries still give the original receipt.
 
 ### PDFs
 
-- A PDF has at most 64 MiB, and must begin and end like one. RKB does not check its pages, read its text or search it.
+- A PDF has at most 64 MiB, must begin with a version, and must end with the place of its cross-reference table, which must
+  be there. RKB does not check its pages, read its text or search it.
 - The same bytes are stored once, however many works or projects use them. The same PDF cannot be attached to one work
   twice. Whether another project has it is not shown.
 - Links, hard links, special files and names that begin with a dot are refused. So is a file that has changed since
   `rkb_inbox` showed it.
 - An attachment is a note with a `context` link to its work. To correct its title, or to move it to another work, revise it
-  with `rkb_write`. Without the link it no longer belongs to any work. Its PDF is kept.
+  with `rkb_write`. It cannot be moved to a work that has the same PDF. Without the link it no longer belongs to any work. Its PDF is kept.
 
 ### Exchange files with other tools
 
@@ -182,6 +192,11 @@ As for `rkb_write`, repeat the same call with the same `request_id` when an answ
 rkb-bib import my-library-1 library.json -- --socket "$RUN/queue.sock" --project demo --allow-write
 rkb-bib export bibtex -- --socket "$RUN/queue.sock" --project demo > demo.bib
 ```
+
+A bibliography of any length works, because both send it in parts. One item can have about 0.5 MiB: its record is limited to
+1 MiB and holds an abstract twice, once to be searched. With
+`rkb_import` and `rkb_export` themselves, an agent must use fewer items or a smaller `limit` when a request exceeds 8 MiB
+or a result of the queue 2 MiB.
 
 The import prints one line for each item. Refused ones do not stop it, but make the exit status 1. Existing
 entries are never changed. To retry, use the same request ID and the same file. BibTeX is only exported, and holds the

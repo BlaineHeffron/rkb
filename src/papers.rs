@@ -22,6 +22,7 @@ const CHUNK: u64 = 512 << 10;
 /// The most inbox files in one answer. Each is read whole.
 const FILES: usize = 10;
 const DAMAGED: &str = "stored PDF is missing or damaged";
+const ABSENT: &str = "PDF is not in the inbox";
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -81,8 +82,8 @@ fn open(path: &Path) -> Option<(File, u64)> {
     let m = file.metadata().ok()?;
     ((m.dev(), m.ino()) == (seen.dev(), seen.ino())).then_some((file, m.len()))
 }
-fn load(path: &Path) -> Option<Vec<u8>> {
-    let (file, size) = open(path)?;
+/// Reads an opened file, whose size the caller has found acceptable.
+fn whole((file, size): (File, u64)) -> Option<Vec<u8>> {
     let mut data = Vec::new();
     file.take(size + 1).read_to_end(&mut data).ok()?;
     (data.len() as u64 == size).then_some(data)
@@ -91,34 +92,69 @@ fn is_folder(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
+fn find(data: &[u8], mark: &[u8]) -> Option<usize> {
+    data.windows(mark.len()).position(|w| w == mark)
+}
+/// The number that starts these bytes, and what follows it.
+fn number(data: &[u8]) -> Option<(usize, &[u8])> {
+    let end = data.iter().position(|b| !b.is_ascii_digit()).unwrap_or(data.len());
+    Some((std::str::from_utf8(&data[..end]).ok()?.parse().ok()?, &data[end..]))
+}
+/// Whether the file ends with the place of a cross-reference table or stream, and has one there. `header` is where the
+/// PDF begins: some files have other bytes first, which their own offsets may or may not count.
+fn has_table(data: &[u8], header: usize) -> Option<bool> {
+    let from = data.len().saturating_sub(2048).max(header);
+    let last = |end: usize, mark: &[u8]| Some(from + data[from..end].windows(mark.len()).rposition(|w| w == mark)?);
+    let end = last(data.len(), b"%%EOF")?;
+    let start = last(end, b"startxref")?;
+    let (offset, rest) = number(data[start + 9..end].trim_ascii_start())?;
+    let body = &data[..start];
+    let at = |place: usize| {
+        let part = body.get(place..)?.trim_ascii_start();
+        if let Some(table) = part.strip_prefix(b"xref") {
+            number(table.trim_ascii_start())?;
+            return find(table, b"trailer");
+        }
+        let (_, rest) = number(part)?;
+        let (_, rest) = number(rest.trim_ascii_start())?;
+        let object = rest.trim_ascii_start().strip_prefix(b"obj")?;
+        find(&object[..find(object, b"stream")?], b"/XRef")
+    };
+    Some(rest.trim_ascii().is_empty() && offset > 0
+        && (at(offset).is_some() || at(offset.checked_add(header)?).is_some()))
+}
 /// Why these bytes are not taken for a whole PDF, if so. This checks the frame of the file, not its pages.
 fn problem(data: &[u8]) -> Option<&'static str> {
-    let has = |part: &[u8], mark: &[u8]| part.windows(mark.len()).any(|w| w == mark);
-    let (start, end) = (&data[..data.len().min(1024)], &data[data.len().saturating_sub(2048)..]);
-    if !has(start, b"%PDF-") {
-        Some("not a PDF")
-    } else if !has(end, b"startxref") || !has(end, b"%%EOF") {
-        Some("incomplete PDF")
-    } else {
-        None
+    let header = find(&data[..data.len().min(1024)], b"%PDF-").filter(|at| {
+        matches!(data[at + 5..], [b'1'..=b'2', b'.', b'0'..=b'9', after, ..] if after.is_ascii_whitespace())
+    });
+    match header {
+        None => Some("not a PDF"),
+        Some(at) if has_table(data, at) != Some(true) => Some("incomplete or damaged PDF"),
+        Some(_) => None,
     }
 }
-/// Reads a PDF from the operator's inbox for one project. The name can only be that of a file directly in it.
-fn receive(dir: &Path, slug: &str, name: &str) -> Result<Vec<u8>> {
-    let folder = dir.join("inbox").join(slug);
-    if !plain(slug) || !is_pdf_name(name) || !is_folder(&dir.join("inbox")) || !is_folder(&folder) {
-        return Err("PDF is not in the inbox".into());
-    }
-    let path = folder.join(name);
-    if fs::symlink_metadata(&path).is_err() {
-        return Err("PDF is not in the inbox".into());
-    }
-    let (_, size) = open(&path).ok_or("linked, special or unreadable file")?;
-    if size > MAX_PDF {
+/// Reads a file that may be taken as a PDF. Size and content are those of one open file.
+fn read_pdf(path: &Path, unreadable: &str) -> Result<Vec<u8>> {
+    let file = open(path).ok_or(unreadable)?;
+    if file.1 > MAX_PDF {
         return Err("PDF is too large".into());
     }
-    let data = load(&path).ok_or("linked, special or unreadable file")?;
+    let data = whole(file).ok_or(unreadable)?;
     problem(&data).map_or(Ok(data), |why| Err(why.into()))
+}
+/// Reads a PDF from the operator's inbox for one project, or gives nothing if it is not there. The name can only be that
+/// of a file directly in it.
+fn receive(dir: &Path, slug: &str, name: &str) -> Result<Option<Vec<u8>>> {
+    let folder = dir.join("inbox").join(slug);
+    let path = folder.join(name);
+    if !is_pdf_name(name) {
+        return Err(ABSENT.into());
+    }
+    if !plain(slug) || !is_folder(&dir.join("inbox")) || !is_folder(&folder) || fs::symlink_metadata(&path).is_err() {
+        return Ok(None);
+    }
+    read_pdf(&path, "linked, special or unreadable file").map(Some)
 }
 /// Whether a project's name can name its inbox.
 fn plain(slug: &str) -> bool {
@@ -148,7 +184,7 @@ pub fn inbox(db: &Db, dir: &Path, slug: &str, offset: usize) -> Result<Vec<Strin
     names.sort();
     let mut rows = Vec::new();
     for name in names.iter().skip(offset).take(FILES) {
-        let (size, digest, why) = match receive(dir, slug, name) {
+        let (size, digest, why) = match receive(dir, slug, name).and_then(|data| Ok(data.ok_or(ABSENT)?)) {
             Ok(data) => (data.len().to_string(), q(&sha256(&data)), "NULL".into()),
             Err(e) => ("NULL".into(), "NULL".into(), q(&e.text)),
         };
@@ -171,7 +207,7 @@ pub fn document(db: &Db, dir: &Path, uid: &str, only: &str, offset: usize) -> Re
     let Some((digest, size)) = found.first().and_then(|row| row.split_once(' ')) else {
         return Ok(Vec::new());
     };
-    let (mut file, length) = open(&dir.join("documents").join(digest)).ok_or(DAMAGED)?;
+    let (mut file, length) = stored(dir, digest).ok_or(DAMAGED)?;
     if length.to_string() != size {
         return Err(DAMAGED.into());
     }
@@ -189,17 +225,39 @@ pub fn document(db: &Db, dir: &Path, uid: &str, only: &str, offset: usize) -> Re
     Ok(vec![format!(r#"{{"sha256":"{digest}","size":{size},"offset":{offset},"data":"{hex}"}}"#)])
 }
 
+/// Opens a stored document, never through a link, not even one in place of the directory.
+fn stored(dir: &Path, digest: &str) -> Option<(File, u64)> {
+    let folder = dir.join("documents");
+    if is_folder(&folder) { open(&folder.join(digest)) } else { None }
+}
+
 /// Whether every listed document is there, whole and unchanged.
 pub fn intact(db: &Db, dir: &Path) -> Result<bool> {
     let listed = db.query("SELECT digest||' '||size FROM document")?;
-    Ok(listed.iter().all(|row| {
+    let folder = dir.join("documents");
+    let usable = is_folder(&folder) || fs::symlink_metadata(&folder).is_err();
+    Ok(usable && listed.iter().all(|row| {
         let (digest, size) = row.split_once(' ').unwrap_or_default();
-        let data = load(&dir.join("documents").join(digest));
-        data.is_some_and(|d| d.len().to_string() == size && sha256(&d) == digest)
+        let file = stored(dir, digest).filter(|(_, length)| length.to_string() == size);
+        file.and_then(whole).is_some_and(|data| sha256(&data) == digest)
     }))
 }
 
-/// Puts a document in place in one step, already on disk under its final name.
+/// Makes what a file or directory holds durable.
+fn sync(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if FAULT.with_borrow(|fault| fault.as_deref() == Some(path)) {
+        return Err(io::ErrorKind::Other.into());
+    }
+    File::open(path)?.sync_all()
+}
+#[cfg(test)]
+thread_local! {
+    /// The path whose sync fails in this thread.
+    pub static FAULT: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Puts a document in place in one step, whole. The caller makes its name durable.
 fn place(folder: &Path, digest: &str, data: &[u8]) -> io::Result<()> {
     let part = folder.join(format!("part-{digest}"));
     match fs::remove_file(&part) {
@@ -212,12 +270,12 @@ fn place(folder: &Path, digest: &str, data: &[u8]) -> io::Result<()> {
     if done.is_err() {
         let _ = fs::remove_file(&part);
     }
-    done?;
-    File::open(folder)?.sync_all()
+    done
 }
 
 /// Attaches the PDF that the new record in `input` names. The file is stored before COMMIT, so a failure can only leave an
-/// unlisted file, which a retry uses.
+/// unlisted file, which a retry uses. A PDF that the project already has may be gone from the inbox, but if a file of that
+/// name is there, it must be the same.
 pub fn attach(db: &Db, dir: &Path) -> Result<()> {
     let valid = db.one(
         "SELECT coalesce(j->>'kind'='note' AND json_type(j,'$.expected') IS NULL
@@ -238,34 +296,41 @@ pub fn attach(db: &Db, dir: &Path) -> Result<()> {
         return Err("PDF is already attached to this work".into());
     }
     // Nothing may tell that another project has this document.
-    let received = if known(&format!("SELECT id FROM record WHERE project={}", q(&slug)))? == "1" {
-        None
-    } else {
-        let data = receive(dir, &slug, &name)?;
-        if sha256(&data) != digest {
-            return Err("PDF in the inbox has changed".into());
-        }
-        Some(data)
-    };
+    let received = receive(dir, &slug, &name)?;
+    if received.as_ref().is_some_and(|data| sha256(data) != digest) {
+        return Err("PDF in the inbox has changed".into());
+    }
+    if received.is_none() && known(&format!("SELECT id FROM record WHERE project={}", q(&slug)))? != "1" {
+        return Err(ABSENT.into());
+    }
     let folder = dir.join("documents");
     let saved = folder.join(&digest);
     let size = match received {
         Some(data) if fs::symlink_metadata(&saved).is_err() => {
             let made = fs::DirBuilder::new().mode(0o700).create(&folder);
-            let made = made.and_then(|_| File::open(dir)?.sync_all());
             if (made.is_err() && !is_folder(&folder)) || place(&folder, &digest, &data).is_err() {
                 return Err("cannot store the PDF".into());
             }
             data.len()
         }
         _ => {
-            let data = load(&saved).filter(|d| sha256(d) == digest).ok_or(DAMAGED)?;
-            if let Some(why) = problem(&data) {
-                return Err(why.into());
+            if !is_folder(&folder) {
+                return Err(DAMAGED.into());
+            }
+            let data = read_pdf(&saved, DAMAGED)?;
+            if sha256(&data) != digest {
+                return Err(DAMAGED.into());
             }
             data.len()
         }
     };
+    // Also for a file found here: the attempt that left it may have failed before this.
+    if [saved.as_path(), folder.as_path(), dir].into_iter().try_for_each(sync).is_err() {
+        return Err("cannot store the PDF".into());
+    }
+    if db.one(&format!("SELECT count(*) FROM document WHERE digest='{digest}' AND size!={size}"))? != "0" {
+        return Err(DAMAGED.into());
+    }
     db.query(&format!(
         "INSERT OR IGNORE INTO document VALUES('{digest}',{size});
          INSERT INTO attachment SELECT id,'{digest}' FROM record,input WHERE uid=j->>'uid'"
@@ -312,7 +377,11 @@ pub fn bibliography(db: &Db, project: &str, find: Option<&str>, page: &Page, onl
                 doi("(csl->>'DOI')"), doi(&f))
         }
     };
-    db.query(&format!("SELECT json_object('uid',uid,'revision',head,'origin',origin,
+    // Imports and earlier versions may have used one key twice. Then no work is exported under it.
+    let key = "trim(csl->>'citation-key')";
+    let shared = format!("SELECT lower({key}) FROM ({}) WHERE {key}!='' GROUP BY 1 HAVING count(*)>1", entries(project));
+    let own = format!("CASE WHEN {key}!='' AND NOT {} AND lower({key}) NOT IN ({shared}) THEN {key} END", reserved(key));
+    db.query(&format!("SELECT json_object('uid',uid,'revision',head,'origin',origin,'key',{own},
       'entry',json(CASE WHEN suid IS NOT NULL THEN json_object('uid',suid,'revision',shead) END),'csl',json(csl),
       'pdfs',json((SELECT json_group_array(json_object('uid',uid,'title',title,'sha256',digest,'size',size)) FROM
         (SELECT p.uid,p.title,d.digest,d.size FROM attachment a JOIN document d USING(digest) JOIN current p ON p.id=a.id
@@ -363,6 +432,34 @@ impl Entry {
         }
     }
 }
+/// The revision before the one just added.
+const PREVIOUS: &str = "input JOIN record r ON r.uid=j->>'uid' JOIN revision v ON v.id=r.id AND v.n=r.head-1";
+/// The works that the previous revision was linked to.
+const LINKED: &str = "SELECT e.dst FROM edge e JOIN record d ON d.id=e.dst WHERE e.src=r.id AND e.sn=r.head-1 AND e.rel='context' AND d.kind='work'";
+
+/// Holds an ordinary write to the same rules where it touches an entry or an attachment, so that none can be made
+/// twice, lost or moved to another work by it. Retries of earlier writes do not come here.
+pub fn guard(db: &Db) -> Result<()> {
+    let yes = |sql: String| Ok::<_, Error>(db.one(&sql)? == "1");
+    let entry = yes("SELECT coalesce(json_type(j,'$.body.csl')='object' AND (j->>'kind'='work' OR (j->>'kind'='note'
+        AND EXISTS (SELECT 1 FROM pins WHERE rel='context' AND dk='work'))),0) FROM input".into())?;
+    if entry {
+        return cite(db);
+    }
+    if yes(format!("SELECT EXISTS (SELECT 1 FROM {PREVIOUS} WHERE json_type(v.body,'$.csl') IS 'object'
+        AND (r.kind='work' OR (r.kind='note' AND EXISTS ({LINKED}))))"))? {
+        return Err("record is an entry, revise it as one".into());
+    }
+    if yes(format!("SELECT EXISTS (SELECT 1 FROM pins p JOIN attachment a ON a.id=p.src WHERE p.k='note' AND p.rel='context'
+        AND p.dk='work' AND (SELECT count(*) FROM attachment o WHERE o.digest=a.digest AND o.id IN ({}))>1)", carriers("p.dst")))? {
+        return Err("PDF is already attached to this work".into());
+    }
+    Ok(())
+}
+/// Whether a citation key could be the name that an export gives to a work without one.
+fn reserved(key: &str) -> String {
+    format!("(length({key})=36 AND lower({key}) GLOB 'rkb-*' AND lower(substr({key},5)) NOT GLOB '*[^0-9a-f]*')")
+}
 /// Holds the record in `input`, already added, to the rules for an entry, and refuses a second one for the same work.
 pub fn cite(db: &Db) -> Result<()> {
     let valid = db.one(&format!(
@@ -374,16 +471,20 @@ pub fn cite(db: &Db) -> Result<()> {
       AND (json_type(j,'$.body.csl.DOI') IS NULL OR (json_type(j,'$.body.csl.DOI')='text'
         AND j->>'$.body.csl.DOI' GLOB '10.[0-9]*/?*' AND j->>'$.body.csl.DOI'={}))
       AND coalesce(json_type(j,'$.body.csl.\"citation-key\"'),'text')='text'
+      AND NOT coalesce({},0)
       AND (j->>'kind'='work' OR (SELECT count(*)=1 AND min(rel='context' AND dk='work') FROM pins)),0) FROM input",
-        doi("(j->>'$.body.csl.DOI')")
+        doi("(j->>'$.body.csl.DOI')"), reserved("(j->>'$.body.csl.\"citation-key\"')")
     ))?;
     if valid != "1" {
         return Err("invalid entry".into());
     }
     let bare = "json_type(v.body,'$.csl') IS NOT 'object'";
-    if db.one(&format!("SELECT count(*) FROM input JOIN record r ON r.uid=j->>'uid' JOIN revision v ON v.id=r.id AND v.n=r.head-1
-        WHERE {bare}"))? != "0" {
+    if db.one(&format!("SELECT count(*) FROM {PREVIOUS} WHERE {bare}"))? != "0" {
         return Err("record is not an entry, describe the work with about".into());
+    }
+    if db.one(&format!("SELECT count(*) FROM {PREVIOUS} WHERE r.kind='note' AND EXISTS ({LINKED})
+        AND (SELECT dst FROM pins) NOT IN ({LINKED})"))? != "0" {
+        return Err("entry belongs to another work".into());
     }
     let note = db.one("SELECT j->>'kind'='note' FROM input")? == "1";
     if note && db.one(&format!("SELECT (SELECT count(*) FROM ({}))=1 AND EXISTS (SELECT 1 FROM current v JOIN pins ON v.id=dst

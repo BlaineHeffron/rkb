@@ -341,7 +341,7 @@ fn add(db: &Db, key: &Key, scope: Option<&str>, input: &str, (act, dir): (Act, &
     }
     db.query("INSERT INTO edge(src,sn,rel,dst,dn) SELECT src,sn,rel,dst,dn FROM pins")?;
     match act {
-        Act::Write => {}
+        Act::Write => papers::guard(db)?,
         Act::Cite => papers::cite(db)?,
         Act::Attach => papers::attach(db, dir)?,
     }

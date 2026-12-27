@@ -125,6 +125,16 @@ def content(home):
         db.close()
 
 
+def balanced(text):
+    """Whether braces match as BibTeX counts them, which a backslash does not change."""
+    depth = 0
+    for c in text:
+        depth += (c == "{") - (c == "}")
+        if depth < 0:
+            return False
+    return depth == 0
+
+
 def saved(home):
     folder = home / "documents"
     return {p.name: p.read_bytes() for p in folder.iterdir()} if folder.exists() else {}
@@ -204,7 +214,7 @@ with tempfile.TemporaryDirectory() as name:
     work = twice("cite", request_id="cite-1", entry=ENTRY)
     note = twice("attach", request_id="pdf-1", work=work, name="alpha.pdf", sha256=sha(ALPHA))
     row = reader.one("10.5555/DEMO.1")
-    assert row == dict(uid=work["uid"], revision=1, origin="local", entry=work, csl=ENTRY,
+    assert row == dict(uid=work["uid"], revision=1, origin="local", key="zeta2021drift", entry=work, csl=ENTRY,
                        pdfs=[dict(uid=note["uid"], title="alpha.pdf", sha256=sha(ALPHA), size=len(ALPHA))])
     assert [a.get("family") for a in row["csl"]["author"]] == ["Zeta", "Alpha", None]
     for find in (work["uid"], "zeta2021drift", "https://doi.org/10.5555/demo.1", "quokka calibration", "Alpha, Bo", "doi:10.5555/demo.1"):
@@ -264,8 +274,13 @@ with tempfile.TemporaryDirectory() as name:
             ({}, "title is required"), (dict(title=" "), "title is required"), (dict(title=["x"]), "title must be text"),
             (dict(title="x", DOI="11.1/x"), "DOI is not valid"), (dict(title="x", DOI="see 10.5555/x"), "DOI is not valid"),
             (dict(title="x", URL="file:///etc/hostname"), "URL must be an http or https link"),
-            (dict(title="x", author="A. Body"), "author must be a list of {family, given} or {literal}"),
-            (dict(title="x", author=[{"given": "A"}]), "author must be a list of {family, given} or {literal}"),
+            (dict(title="x", author="A. Body"), "author must be a list of {family, given} or {literal}, all text"),
+            (dict(title="x", author=[{"given": "A"}]), "author must be a list of {family, given} or {literal}, all text"),
+            *((dict(title="x", author=[{"family": "A", k: 42}]), "author must be a list of {family, given} or {literal}, all text")
+              for k in ("given", "suffix", "dropping-particle", "non-dropping-particle")),
+            (dict(title="x", volume=["1"]), "volume must be text or a number"),
+            (dict(title="x", **{"citation-key": "RKB-" + second["uid"]}),
+             "citation-key is of the form that exports give to works without one"),
             (dict(title="x", issued={"date-parts": [["soon"]]}), "issued needs whole numbers in date-parts"),
             (dict(title="x", issued={"date-parts": [[2020, 40]]}), "issued has an impossible date"),
             (dict(title="x", type="No Type"), "type is not a CSL type"),
@@ -294,6 +309,39 @@ with tempfile.TemporaryDirectory() as name:
     refused(dict(title="Plain work"), "record is not an entry, describe the work with about", uid=plain["uid"], expected=1)
     twice("cite", request_id="about-4", entry=dict(title="Plain work"), about=plain)
     assert reader.call("show", uid=plain["uid"])[0]["body"] == {"kept": 1}
+    # An entry stays with its work, also when it is edited.
+    refused(dict(title="Moved"), "entry belongs to another work", about=plain, uid=about["uid"], expected=2)
+    refused(dict(title="Moved"), "entry belongs to another work", about=dict(uid=reader.one("Imported with a file")["uid"], revision=1),
+            uid=about["uid"], expected=2)
+
+    # An ordinary write follows the same rules where it touches an entry or an attachment.
+    def written(text, kind="work", title="Bypass", **record):
+        found = author.call("write", request_id="bypass", record=dict(kind=kind, title=title, text="x", **record))
+        assert found == text, (record, found)
+
+    def csl(**more):
+        return {"csl": dict(type="book", title="Bypass", **more)}
+
+    linked = [dict(target, rel="context")]
+    written(f"DUPLICATE DOI: {old['uid']}", body=csl(DOI="10.5555/imported"))
+    written("invalid entry", body=csl(DOI="10.5555/IMPORTED"))
+    written("invalid entry", body=csl(**{"citation-key": "rkb-" + second["uid"]}))
+    written("work already has an entry, revise that", "note", body=csl(), pins=linked)
+    written("record is not an entry, describe the work with about", body=csl(), uid=plain["uid"], expected=1)
+    written("record is an entry, revise it as one", uid=second["uid"], expected=1)
+    written("record is an entry, revise it as one", "note", uid=about["uid"], expected=2)
+    written("record is an entry, revise it as one", "note", uid=about["uid"], expected=2, pins=linked)
+    written("entry belongs to another work", "note", body=csl(), uid=about["uid"], expected=2, pins=[dict(plain, rel="context")])
+    # An attachment can be renamed, moved and detached, but never becomes the second one of its work.
+    spare = twice("cite", request_id="spare", entry=dict(title="Spare"))
+    mobile = twice("attach", request_id="spare-pdf", work=spare, name="alpha.pdf", sha256=sha(ALPHA))
+    written("PDF is already attached to this work", "note", uid=mobile["uid"], expected=1, pins=[dict(second, rel="context")])
+    move = dict(kind="note", title="Renamed", text="x", uid=mobile["uid"])
+    assert author.call("write", request_id="renamed", record=dict(move, expected=1, pins=[dict(spare, rel="context")]))
+    assert [p["title"] for p in reader.one("Spare")["pdfs"]] == ["Renamed"]
+    assert author.call("write", request_id="moved", record=dict(move, expected=2, pins=[dict(plain, rel="context")]))[0]["revision"] == 3
+    assert reader.one("Spare")["pdfs"] == [] and [p["uid"] for p in reader.one("Plain work")["pdfs"]] == [mobile["uid"]]
+    assert author.call("write", request_id="detached", record=dict(move, expected=3))[0]["revision"] == 4
     # A plain write cannot pass as an attachment.
     pdf = dict(kind="note", title="alpha.pdf", text="PDF of the linked work", body={"pdf": dict(name="alpha.pdf", sha256=sha(ALPHA))},
                pins=[dict(plain, rel="context")])
@@ -324,13 +372,16 @@ with tempfile.TemporaryDirectory() as name:
 
     text, report = exported(reader, "bibtex", limit=50)
     assert report["entries"] == len(reader.bib(limit=50)) == text.count("\n}\n") and not report["skipped"] and report["next_offset"] is None
-    assert "@book{mora2018,\n  author = {de Mora, Li and {Rock and Sons}},\n  title = {{Moraines \\& 50\\% \\{invented\\}}},\n" in text
+    assert "@book{mora2018,\n  author = {de Mora, Li and {Rock and Sons}},\n  title = {{Moraines \\& 50\\% \\textbraceleft{}invented\\textbraceright{}}},\n" in text
     assert "publisher = {Synthetic\\_Press}" in text and "pages = {11--19}" in text and "month = {5}" in text
     assert "author = {Zeta, Ann and Alpha, Bo and {The Synthetic and Imaginary Group}}" in text
-    assert "doi = {10.5555/demo.1}" in text and text.count("{") == text.count("}")
+    assert "doi = {10.5555/demo.1}" in text and balanced(text)
     assert report["missing"][mora["uid"]] == ["DOI", "URL"]
     keys = re.findall(r"^@\w+\{(.*),$", text, re.M)
     assert len(set(keys)) == report["entries"]
+    brace = twice("cite", request_id="brace", entry=dict(title="left {", author=[{"literal": "} right"}], URL="https://example.invalid/{"))
+    text, _ = exported(reader, "bibtex", find=brace["uid"])
+    assert balanced(text) and "title = {{left \\textbraceleft{}}}" in text and "%7B" in text
     text, report = exported(reader, "csl-json", limit=3)
     assert report["next_offset"] == 3 and len(json.loads(text)) == 3
 
@@ -361,7 +412,7 @@ with tempfile.TemporaryDirectory() as name:
         f.truncate((64 << 20) + 1)
     odd = "linked, special or unreadable file"
     found = {r["name"]: r["problem"] for page in (0, 10) for r in author.call("inbox", offset=page)}
-    assert found == {"text.pdf": "not a PDF", "empty.pdf": "not a PDF", "cut.pdf": "incomplete PDF", "huge.pdf": "PDF is too large",
+    assert found == {"text.pdf": "not a PDF", "empty.pdf": "not a PDF", "cut.pdf": "incomplete or damaged PDF", "huge.pdf": "PDF is too large",
                      "large.pdf": None, "link.pdf": odd, "hard.pdf": odd, "pipe.pdf": odd, "folder.pdf": odd}, found
     fresh, state = paper("never stored"), content(store)
 
@@ -456,7 +507,7 @@ with tempfile.TemporaryDirectory() as name:
     assert direct.call("cite", request_id="cite-1", entry=ENTRY) == [work] and fetch(direct, big["uid"]) == LARGE
     assert direct.call("attach", request_id="crash", work=changed, name="fresh.pdf", sha256=sha(fresh)) == [crash]
     rows = direct.bib(limit=50)
-    assert len(rows) == 13, len(rows)
+    assert len(rows) == 15, len(rows)
     for args in (["cite", "x"], ["attach", "x"], ["inbox"], ["--project", "demo", "cite", "x"], ["--project", "demo", "inbox"]):
         cli(*args, data=b"{}", ok=False)
     text = exported(direct, "bibtex", limit=50)
@@ -499,6 +550,29 @@ with tempfile.TemporaryDirectory() as name:
 
     assert known(back) == known(x for i, x in enumerate(json.loads(exports)) if i not in left)
     assert tool("rkb-bib", "export", "bibtex", "--", "--project", "demo").count("\n}\n") == len(rows)
+
+    # Keys that an earlier version or an import left on two works, or in the reserved form, never give one name twice.
+    db = sqlite3.connect(tmp / "new" / "store.db", isolation_level=None)
+    db.execute("begin")
+    for i, key in enumerate(("Twin2020", "twin2020", "rkb-" + "0" * 32, "single")):
+        number = db.execute("insert into record(project,kind,origin,external) values('demo','work','zotero',?)", (str(i),)).lastrowid
+        db.execute("insert into revision(id,n,title,text,body) values(?,1,?,'x',?)", (number, f"Twin {i}", json.dumps(
+            {"csl": {"type": "book", "title": f"Twin {i}", "citation-key": key}})))
+    db.execute("commit")
+    db.close()
+    names = [x["id"] for x in json.loads(tool("rkb-bib", "export", "csl-json", "--", "--project", "demo", home=tmp / "new"))]
+    assert len({x.lower() for x in names}) == len(names) == len(back) + 4 and "single" in names
+    assert not {"Twin2020", "twin2020", "rkb-" + "0" * 32} & set(names)
+
+    # Items too large for one request or one result of the queue are taken in smaller groups.
+    service = Queue(store)
+    heavy = [dict(id=f"heavy{i}", type="book", title=f"Heavy {i}", abstract="\u6e2c" * 120_000) for i in range(12)]
+    (tmp / "heavy.json").write_text(json.dumps(heavy))
+    through = ("--socket", run / "queue.sock", "--project", "demo")
+    for _ in range(2):
+        assert tool("rkb-bib", "import", "heavy", tmp / "heavy.json", "--", *through, "--allow-write").count('"revision": 1') == 12
+    assert tool("rkb-bib", "export", "csl-json", "--", *through).count('"id": "heavy') == 12
+    service.stop()
     print("PASS direct mode, backup, restore, split and file exchange: same entries, PDFs and receipts")
     for server in servers:
         server.process.stdin.close()

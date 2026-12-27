@@ -14,7 +14,8 @@ const HELP: &str = "rkb [--store DIR] [--project SLUG [--allow-write]] COMMAND
   write REQUEST_ID  (one JSON object on standard input)
   inbox [OFFSET] | cite REQUEST_ID | attach REQUEST_ID  (only with --allow-write; the last two as write)
 --project limits any command except init, doctor and write to one existing project
---allow-write also permits write there, without a project field; otherwise it only goes with projects";
+--allow-write also permits write there, without a project field; otherwise it only goes with projects,
+  inbox, cite and attach";
 /// The commands that need permission to write.
 const WRITERS: [&str; 4] = ["write", "cite", "attach", "inbox"];
 fn num(args: &[String], i: usize, default: usize) -> Result<usize> {

@@ -9,6 +9,7 @@ import sys
 USAGE = """rkb-bib import REQUEST_ID FILE.json -- RKB_MCP_ARGUMENTS   (with --allow-write)
 rkb-bib export csl-json|bibtex -- RKB_MCP_ARGUMENTS   (writes to standard output)"""
 BATCH = 50
+ROOM = 7 << 20  # bytes of items in one request to rkb-mcp, whose lines are limited
 
 
 def main(args):
@@ -43,25 +44,40 @@ def main(args):
 
     clean = True
     if command == "import":
-        for start in range(0, len(items), BATCH):
-            result = call("rkb_import", request_id=f"{rest[0]}.{start}", items=items[start:start + BATCH])
+        sizes, start = [len(json.dumps(item)) + 2 for item in items], 0
+        while start < len(items):
+            count = 1
+            while count < BATCH and start + count < len(items) and sum(sizes[start:start + count + 1]) <= ROOM:
+                count += 1
+            if sizes[start] > ROOM:
+                clean = False
+                print(json.dumps(dict(item=start, error="Invalid entry: too large")))
+                start += 1
+                continue
+            result = call("rkb_import", request_id=f"{rest[0]}.{start}", items=items[start:start + count])
             for row in json.loads(result["content"][0]["text"]):
                 clean &= "error" not in row
                 print(json.dumps(dict(row, item=start + row["item"]), ensure_ascii=False))
             if result.get("isError"):
                 sys.exit("rkb-bib: stopped, retry with the same request id and file")
+            start += count
     else:
-        parts, offset = [], 0
+        parts, offset, limit = [], 0, BATCH
         while offset is not None:
-            result = call("rkb_export", project=slug, format=rest[0], limit=BATCH, offset=offset)
+            result = call("rkb_export", project=slug, format=rest[0], limit=limit, offset=offset)
             if result.get("isError"):
-                sys.exit("rkb-bib: export failed")
+                if limit == 1:
+                    sys.exit("rkb-bib: export failed")
+                limit //= 2  # the result may have been too large for the queue
+                continue
             text, report = (part["text"] for part in result["content"])
             report = json.loads(report)
             parts.append(text)
             for uid, why in report["skipped"].items():
                 clean = False
                 sys.stderr.write(f"rkb-bib: skipped {uid}: {why}\n")
+            for uid in report["unusable_keys"]:
+                sys.stderr.write(f"rkb-bib: citation key of {uid} is not unique, exported as rkb-{uid}\n")
             offset = report["next_offset"]
         if rest[0] == "bibtex":
             sys.stdout.write("\n".join(filter(None, parts)))
