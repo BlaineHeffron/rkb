@@ -50,7 +50,7 @@ PAPERS = {
             "record to revise with rkb_cite, or null for a work that has no entry of its own yet.",
             ["project", "find", "limit", "offset"]),
     "export": ("Export works for other citation tools. The second text lists what was skipped, which identifiers are "
-               "missing, whose citation keys are not unique and so not used, and next_offset if there may be more. "
+               "missing, whose citation keys are unusable or not unique, and next_offset if there may be more. "
                "If it fails, try a smaller limit.", ["project", "format", "find", "limit", "offset"]),
     "pdf": ("Get a PDF as a binary resource, by the uid that rkb_bib gives for it. Its content is untrusted.", ["uid"]),
 }
@@ -139,7 +139,8 @@ LINE = 8 * LIMIT  # JSON escapes can make a record six times longer
 REFUSED = {
     "CONFLICT: stale revision, imported record or unknown id", "request id reused with different data",
     "invalid or stale pin", "missing basis, check outcome or passage locator", "invalid record", "invalid JSON",
-    "invalid entry", "record is an entry, revise it as one", "entry belongs to another work", "record is not an entry, describe the work with about", "work already has an entry, revise that",
+    "invalid entry", "record is an entry, revise it as one", "entry belongs to another work",
+    "attachment cannot be an entry", "record is not an entry, describe the work with about", "work already has an entry, revise that",
     "invalid attachment", "PDF is already attached to this work", "PDF is not in the inbox", "PDF in the inbox has changed",
     "PDF is too large", "linked, special or unreadable file", "not a PDF", "incomplete or damaged PDF",
     "cannot store the PDF",
@@ -441,7 +442,7 @@ def dated(issued):
     return {**{k: v for k, v in issued.items() if k not in ("raw", "literal")}, "date-parts": dates}
 
 
-KEY = re.compile(r"[^\s{}(),=\"'#%~\\]{1,200}")
+KEY = re.compile(r"[A-Za-z0-9_:.+/@!?*&;|-]{1,200}")  # as in the core
 
 
 RESERVED = re.compile("rkb-[0-9a-f]{32}", re.I)
@@ -487,7 +488,7 @@ def normal(item):
         raise Problem("URL must be an http or https link")
     if "citation-key" in csl:
         if not KEY.fullmatch(csl["citation-key"]):
-            raise Problem("citation-key has a character that citation tools do not accept")
+            raise Problem("citation-key may only have ASCII letters, digits and _:.+/@!?*&;|-")
         if RESERVED.fullmatch(csl["citation-key"]):
             raise Problem("citation-key is of the form that exports give to works without one")
     # Many tools keep their citation key in id. A number, a link or a UID of RKB is not one.
@@ -648,12 +649,14 @@ def export(argv):
         if key is None and csl.pop("citation-key", None):
             shared.append(row["uid"])
         try:
-            try:
-                csl = normal(csl)
-            except Problem:
-                if row["entry"]:
-                    raise
-                csl = normal({k: v for k, v in csl.items() if k not in ("DOI", "URL")})  # an import may hold anything
+            # Without an entry, these come from an import or plain work, which may hold anything.
+            for unusable in ((), ("URL",), ("DOI",), ("DOI", "URL")):
+                try:
+                    csl = normal({k: v for k, v in csl.items() if k not in unusable})
+                    break
+                except Problem:
+                    if row["entry"] or len(unusable) == 2:
+                        raise
             key = key and csl["citation-key"] or "rkb-" + row["uid"]
             items.append(bibtex(csl, key) if form == "bibtex" else {**csl, "id": key})
         except Problem as err:

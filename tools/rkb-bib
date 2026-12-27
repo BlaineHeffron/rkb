@@ -77,7 +77,7 @@ def main(args):
                 clean = False
                 sys.stderr.write(f"rkb-bib: skipped {uid}: {why}\n")
             for uid in report["unusable_keys"]:
-                sys.stderr.write(f"rkb-bib: citation key of {uid} is not unique, exported as rkb-{uid}\n")
+                sys.stderr.write(f"rkb-bib: citation key of {uid} is unusable or not unique, exported as rkb-{uid}\n")
             offset = report["next_offset"]
         if rest[0] == "bibtex":
             sys.stdout.write("\n".join(filter(None, parts)))

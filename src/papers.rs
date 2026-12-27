@@ -377,10 +377,11 @@ pub fn bibliography(db: &Db, project: &str, find: Option<&str>, page: &Page, onl
                 doi("(csl->>'DOI')"), doi(&f))
         }
     };
-    // Imports and earlier versions may have used one key twice. Then no work is exported under it.
-    let key = "trim(csl->>'citation-key')";
-    let shared = format!("SELECT lower({key}) FROM ({}) WHERE {key}!='' GROUP BY 1 HAVING count(*)>1", entries(project));
-    let own = format!("CASE WHEN {key}!='' AND NOT {} AND lower({key}) NOT IN ({shared}) THEN {key} END", reserved(key));
+    // Imports and earlier versions may have used one key twice, or an unusable one. No work is exported under those.
+    let key = "(csl->>'citation-key')";
+    let fine = usable(key);
+    let shared = format!("SELECT lower({key}) FROM ({}) WHERE {fine} GROUP BY 1 HAVING count(*)>1", entries(project));
+    let own = format!("CASE WHEN {fine} AND lower({key}) NOT IN ({shared}) THEN {key} END");
     db.query(&format!("SELECT json_object('uid',uid,'revision',head,'origin',origin,'key',{own},
       'entry',json(CASE WHEN suid IS NOT NULL THEN json_object('uid',suid,'revision',shead) END),'csl',json(csl),
       'pdfs',json((SELECT json_group_array(json_object('uid',uid,'title',title,'sha256',digest,'size',size)) FROM
@@ -456,9 +457,11 @@ pub fn guard(db: &Db) -> Result<()> {
     }
     Ok(())
 }
-/// Whether a citation key could be the name that an export gives to a work without one.
-fn reserved(key: &str) -> String {
-    format!("(length({key})=36 AND lower({key}) GLOB 'rkb-*' AND lower(substr({key},5)) NOT GLOB '*[^0-9a-f]*')")
+/// Whether a citation key can stand in an export as it is. ASCII has only one form of each character, so keys that differ
+/// here also differ there. The form that an export gives to a work without a key is not one.
+fn usable(key: &str) -> String {
+    format!("(typeof({key})='text' AND length({key}) BETWEEN 1 AND 200 AND {key} NOT GLOB '*[^A-Za-z0-9_:.+/@!?*&;|-]*'
+      AND NOT (length({key})=36 AND lower({key}) GLOB 'rkb-*' AND lower(substr({key},5)) NOT GLOB '*[^0-9a-f]*'))")
 }
 /// Holds the record in `input`, already added, to the rules for an entry, and refuses a second one for the same work.
 pub fn cite(db: &Db) -> Result<()> {
@@ -470,13 +473,16 @@ pub fn cite(db: &Db) -> Result<()> {
       AND j->>'$.body.csl.title'=j->>'title'
       AND (json_type(j,'$.body.csl.DOI') IS NULL OR (json_type(j,'$.body.csl.DOI')='text'
         AND j->>'$.body.csl.DOI' GLOB '10.[0-9]*/?*' AND j->>'$.body.csl.DOI'={}))
-      AND coalesce(json_type(j,'$.body.csl.\"citation-key\"'),'text')='text'
-      AND NOT coalesce({},0)
+      AND (json_type(j,'$.body.csl.\"citation-key\"') IS NULL OR {})
       AND (j->>'kind'='work' OR (SELECT count(*)=1 AND min(rel='context' AND dk='work') FROM pins)),0) FROM input",
-        doi("(j->>'$.body.csl.DOI')"), reserved("(j->>'$.body.csl.\"citation-key\"')")
+        doi("(j->>'$.body.csl.DOI')"), usable("(j->>'$.body.csl.\"citation-key\"')")
     ))?;
     if valid != "1" {
         return Err("invalid entry".into());
+    }
+    // Its own PDF would come along to the work, past the rules for attachments.
+    if db.one("SELECT count(*) FROM input JOIN record r ON r.uid=j->>'uid' JOIN attachment a ON a.id=r.id")? != "0" {
+        return Err("attachment cannot be an entry".into());
     }
     let bare = "json_type(v.body,'$.csl') IS NOT 'object'";
     if db.one(&format!("SELECT count(*) FROM {PREVIOUS} WHERE {bare}"))? != "0" {

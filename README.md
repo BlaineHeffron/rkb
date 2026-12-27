@@ -156,8 +156,9 @@ As for `rkb_write`, repeat the same call with the same `request_id` when an answ
 - **Fields.** `title` is required. Authors keep their order. Missing identifiers are simply absent, and `rkb_export`
   lists them for each work. Fields that RKB does not know are kept. DOIs are stored in lower case without a link before
   them, dates as numbers, and text in one Unicode form (NFC). `id` is not stored: if it looks like a citation key and there is no
-  `citation-key`, it becomes that. An export has the citation key as `id`, or else `rkb-` and the UID. Keys of that form
-  are refused. If imported works share a key, none is exported under it, and the export says so.
+  `citation-key`, it becomes that. An export has the citation key as `id`, or else `rkb-` and the UID. A key may have ASCII
+  letters, digits and `_:.+/@!?*&;|-`, but not that form. If imported works share a key or have an unusable one, they are
+  exported without it, and the export says so.
 - **Editing.** Give the whole new entry, with `uid` and `expected` from `entry` in `rkb_bib`. This adds a revision.
   `CONFLICT` means that someone else was first. Links from the PDF and from other records then count as stale until they
   are renewed, but the PDF stays attached.
