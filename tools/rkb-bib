@@ -1,0 +1,80 @@
+#!/usr/bin/env -S python3 -I -S -B
+"""Import or export a project's bibliography as a file, through the rkb-mcp beside this one, by its rules and with its
+arguments. An import is a list of CSL-JSON items. Repeat it with the same REQUEST_ID and file to retry it."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+USAGE = """rkb-bib import REQUEST_ID FILE.json -- RKB_MCP_ARGUMENTS   (with --allow-write)
+rkb-bib export csl-json|bibtex -- RKB_MCP_ARGUMENTS   (writes to standard output)"""
+BATCH = 50
+
+
+def main(args):
+    command, *rest = args[:args.index("--")] if "--" in args else sys.exit(USAGE)
+    if not (command == "import" and len(rest) == 2 or command == "export" and rest in (["csl-json"], ["bibtex"])):
+        sys.exit(USAGE)
+    server_args = args[args.index("--") + 1:]
+    if "--project" not in server_args[:-1]:
+        sys.exit(USAGE)
+    slug = server_args[server_args.index("--project") + 1]
+    if command == "import":
+        items = json.loads(Path(rest[1]).read_text(encoding="utf-8"))
+        if type(items) is not list:
+            sys.exit("rkb-bib: the file is not a list of CSL-JSON items")
+    server = subprocess.Popen([Path(__file__).resolve().with_name("rkb-mcp"), *server_args], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE)
+
+    def call(name, **arguments):
+        message = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name=name, arguments=arguments))
+        try:
+            server.stdin.write(json.dumps(message).encode() + b"\n")
+            server.stdin.flush()
+        except BrokenPipeError:
+            pass
+        line = server.stdout.readline()
+        if not line:
+            sys.exit("rkb-bib: rkb-mcp ended")
+        reply = json.loads(line)
+        if "result" not in reply:
+            sys.exit("rkb-bib: request refused, check the arguments and the file")
+        return reply["result"]
+
+    clean = True
+    if command == "import":
+        for start in range(0, len(items), BATCH):
+            result = call("rkb_import", request_id=f"{rest[0]}.{start}", items=items[start:start + BATCH])
+            for row in json.loads(result["content"][0]["text"]):
+                clean &= "error" not in row
+                print(json.dumps(dict(row, item=start + row["item"]), ensure_ascii=False))
+            if result.get("isError"):
+                sys.exit("rkb-bib: stopped, retry with the same request id and file")
+    else:
+        parts, offset = [], 0
+        while offset is not None:
+            result = call("rkb_export", project=slug, format=rest[0], limit=BATCH, offset=offset)
+            if result.get("isError"):
+                sys.exit("rkb-bib: export failed")
+            text, report = (part["text"] for part in result["content"])
+            report = json.loads(report)
+            parts.append(text)
+            for uid, why in report["skipped"].items():
+                clean = False
+                sys.stderr.write(f"rkb-bib: skipped {uid}: {why}\n")
+            offset = report["next_offset"]
+        if rest[0] == "bibtex":
+            sys.stdout.write("\n".join(filter(None, parts)))
+        else:
+            json.dump([item for part in parts for item in json.loads(part)], sys.stdout, ensure_ascii=False, indent=1)
+            print()
+    server.stdin.close()
+    server.wait()
+    return 0 if clean else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, ValueError) as err:
+        sys.exit(f"rkb-bib: {err}")

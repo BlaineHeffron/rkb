@@ -1,6 +1,7 @@
 //! RKB commands for any caller. Nothing here reads arguments, environment or standard streams, prints, or exits.
 //! Each command runs on its own connection, which is closed and checked before the result is returned.
 mod db;
+mod papers;
 mod service;
 #[cfg(test)]
 mod tests;
@@ -86,6 +87,31 @@ pub enum Query<'a> {
         uid: &'a str,
         page: Page,
     },
+    /// The works of a project as a bibliography, or those that match a UID, DOI, citation key or phrase.
+    Bib {
+        project: &'a str,
+        find: Option<&'a str>,
+        page: Page,
+    },
+    /// The PDFs that the operator left for the session's own project. Only for a session that may write.
+    Inbox {
+        offset: usize,
+    },
+    /// Part of a record's document, from a byte onward, as hex.
+    Pdf {
+        uid: &'a str,
+        offset: usize,
+    },
+}
+
+/// What a write is for. Each stores one record revision in the same way, by the same rules.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Act {
+    Write,
+    /// The record is a bibliographic entry, and no other work may have the same.
+    Cite,
+    /// The record is a new note that attaches a PDF to a work.
+    Attach,
 }
 
 /// Creates a store in a new directory.
@@ -222,12 +248,19 @@ fn prepare(
     key: &Key,
     scope: Option<&str>,
     input: &str,
+    special: (Act, &Path),
 ) -> std::result::Result<Receipt, Outcome> {
     db.query("BEGIN IMMEDIATE")
         .and_then(|_| known(db, scope))
         .map_err(Outcome::Rejected)?;
     match key.stored(db) {
-        Ok(None) => add(db, key, scope, input).map_err(Outcome::Rejected),
+        Ok(None) => add(db, key, scope, input, special).map_err(Outcome::Rejected),
+        Ok(Some(Ok(receipt))) if special.0 == Act::Attach => match papers::attached(db, &receipt.uid) {
+            Ok(true) => Err(Outcome::Replayed(receipt)),
+            // The same record was stored by a plain write, without the PDF.
+            Ok(false) => Err(Outcome::Rejected("request id reused with different data".into())),
+            Err(e) => Err(Outcome::Unknown(e)),
+        },
         Ok(Some(Ok(receipt))) => Err(Outcome::Replayed(receipt)),
         Err(e) if e.code.is_none() => Err(Outcome::Rejected(e)),
         // An earlier call may have stored this write.
@@ -235,7 +268,7 @@ fn prepare(
     }
 }
 /// Adds the record or revision, its links and its receipt.
-fn add(db: &Db, key: &Key, scope: Option<&str>, input: &str) -> Result<Receipt> {
+fn add(db: &Db, key: &Key, scope: Option<&str>, input: &str, (act, dir): (Act, &Path)) -> Result<Receipt> {
     let Key { request, payload, .. } = key;
     db.query(&format!(
         "CREATE TEMP TABLE input AS SELECT {payload} AS j, char(9,10,11,12,13,32) AS ws;"
@@ -306,8 +339,13 @@ fn add(db: &Db, key: &Key, scope: Option<&str>, input: &str) -> Result<Receipt> 
       WHEN 'claim' THEN (SELECT count(*) FROM pins WHERE rel='basis')>0 ELSE 1 END FROM input")?!="1"{
         return Err("missing basis, check outcome or passage locator".into());
     }
-    db.query(&format!("INSERT INTO edge(src,sn,rel,dst,dn) SELECT src,sn,rel,dst,dn FROM pins;
-      INSERT INTO receipt SELECT {request},{payload},id,head FROM record,input WHERE uid=j->>'uid';"))?;
+    db.query("INSERT INTO edge(src,sn,rel,dst,dn) SELECT src,sn,rel,dst,dn FROM pins")?;
+    match act {
+        Act::Write => {}
+        Act::Cite => papers::cite(db)?,
+        Act::Attach => papers::attach(db, dir)?,
+    }
+    db.query(&format!("INSERT INTO receipt SELECT {request},{payload},id,head FROM record,input WHERE uid=j->>'uid';"))?;
     // Read before COMMIT, so that no later failure can hide a stored write.
     key.receipt(db)
 }
@@ -343,6 +381,7 @@ pub struct Session {
     file: PathBuf,
     scope: Option<String>,
     write: bool,
+    act: Act,
 }
 impl Session {
     pub fn open(dir: &Path, scope: Option<&str>, write: bool) -> Result<Self> {
@@ -354,7 +393,14 @@ impl Session {
             file,
             scope: scope.map(String::from),
             write,
+            act: Act::Write,
         })
+    }
+
+    /// Makes the write of this session one of another kind.
+    pub fn acting(mut self, act: Act) -> Self {
+        self.act = act;
+        self
     }
 
     /// Checks a request ID, so that a caller can refuse it before reading the input.
@@ -396,14 +442,14 @@ impl Session {
             Ok(())
         };
         let Session {
-            db, file, scope, ..
+            db, file, scope, act, ..
         } = self;
         if let Err(e) = allowed {
             return finish(db, Outcome::Rejected(e));
         }
         let scope = scope.as_deref();
         let key = Key::new(request, scope, input);
-        let receipt = match prepare(&db, &key, scope, input) {
+        let receipt = match prepare(&db, &key, scope, input, (act, file.parent().unwrap_or(&file))) {
             Ok(receipt) => receipt,
             Err(outcome) => return finish(db, outcome),
         };
@@ -432,6 +478,10 @@ impl Session {
     fn read_within(mut self, query: Query, most: usize) -> Result<Vec<String>> {
         self.db.limit(most);
         self.read(query)
+    }
+
+    fn dir(&self) -> &Path {
+        self.file.parent().unwrap_or(&self.file)
     }
 
     // May leave a transaction open.
@@ -483,6 +533,9 @@ impl Session {
                || db.one("SELECT (SELECT count(*) FROM search)=(SELECT count(*) FROM record)")?!="1" {
                 return Err("integrity failure".into());
             }
+            if !papers::intact(db, self.dir())? {
+                return Err("document missing or damaged".into());
+            }
             db.query("SELECT json_object('integrity','ok','records',(SELECT count(*) FROM record),'edges',(SELECT count(*) FROM edge),'documents',(SELECT count(*) FROM document))")
             }
             Query::Show { uid, revision: None } => revisions(uid, "AND n=head"),
@@ -518,6 +571,12 @@ impl Session {
             Query::List { project, kind, page } => current(project, [
                 "substr(c.text,1,180)", "", &of_kind(kind), "", "c.title,c.uid", &page.sql()?,
             ]),
+            Query::Bib { project, find, page } => papers::bibliography(db, project, find, &page, &only("project")),
+            Query::Inbox { offset } => match &self.scope {
+                Some(slug) if self.write => papers::inbox(db, self.dir(), slug, within(offset, 0, 1_000_000)?),
+                _ => Err("the inbox needs a project that may be written".into()),
+            },
+            Query::Pdf { uid, offset } => papers::document(db, self.dir(), uid, &only("project"), offset),
         }
     }
 }

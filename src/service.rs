@@ -2,7 +2,7 @@
 //! One thread runs every request, so reads and writes take turns.
 //! One mutex guards every decision about permission. No SQL, file or socket work happens while it is held.
 use crate::{
-    commit, db::Db, locate, valid_request, Error, Outcome, Page, Query, Session, MAX_INPUT,
+    commit, db::Db, locate, valid_request, Act, Error, Outcome, Page, Query, Session, MAX_INPUT,
     SUFFIXES,
 };
 use std::{
@@ -164,7 +164,7 @@ impl End {
 }
 
 enum Work {
-    Write { request: String, record: String },
+    Write { act: Act, request: String, record: String },
     /// With `write`, this also needs a store that can be written.
     Read { query: String, write: bool },
 }
@@ -324,8 +324,8 @@ impl Shared {
             Err(e) if e.code == Some(5) => return (End::NotRun("store is busy"), false),
             Err(_) => return (End::NotRun(UNSAFE), true),
         };
-        let (request, record) = match &job.work {
-            Work::Write { request, record } => (request, record),
+        let (act, request, record) = match &job.work {
+            Work::Write { act, request, record } => (*act, request, record),
             Work::Read { query, .. } => {
                 let rows = parse_query(query).and_then(|q| session.read_within(q, MAX_ROWS));
                 if check().is_err() {
@@ -348,7 +348,7 @@ impl Shared {
                 why.into()
             })
         };
-        let outcome = session.write_if(request, record, allow, |db| {
+        let outcome = session.acting(act).write_if(request, record, allow, |db| {
             self.steps.at(Step::Committing);
             self.steps.commit(db)
         });
@@ -559,7 +559,7 @@ fn exchange(stream: &Arc<UnixStream>, place: &mut Place) -> Result<Reply, Reply>
         return Err(not_run(CANCELLED));
     }
     let work = match request {
-        Some(request) => Work::Write { request: request.into(), record },
+        Some((act, request)) => Work::Write { act, request: request.into(), record },
         None => Work::Read { query: record, write },
     };
     Ok(place.run(id, work, stream))
@@ -634,8 +634,8 @@ struct Header<'a> {
     slug: &'a str,
     /// Whether the project must be writable.
     write: bool,
-    /// The request ID of a write. A query has none.
-    request: Option<&'a str>,
+    /// What a write is for, and its request ID. A query has none.
+    request: Option<(Act, &'a str)>,
     /// The size of the record or query that follows.
     length: usize,
 }
@@ -646,10 +646,15 @@ fn parse(line: &str) -> Result<Header<'_>, Reply> {
     };
     let fields: Vec<&str> = line.split('\t').collect();
     match fields[..] {
-        [VERSION, "write", slug, request, length] => {
+        [VERSION, act @ ("write" | "cite" | "attach"), slug, request, length] => {
+            let act = match act {
+                "cite" => Act::Cite,
+                "attach" => Act::Attach,
+                _ => Act::Write,
+            };
             valid_request(request, true).map_err(|e| refused(&e.text))?;
             let length = size(length, MAX_INPUT, "record length is out of range")?;
-            Ok(Header { slug, write: true, request: Some(request), length })
+            Ok(Header { slug, write: true, request: Some((act, request)), length })
         }
         [VERSION, _, _, _, _] => Err(refused("only write is served")),
         [READ_VERSION, access @ ("read" | "write"), slug, length] => {
@@ -682,6 +687,13 @@ fn parse_query(text: &str) -> crate::Result<Query<'_>> {
         },
         ["show", uid] => Query::Show { uid, revision: None },
         ["links", uid, limit, offset] => Query::Links { uid, page: page(limit, offset)? },
+        ["bib", project, find, limit, offset] => Query::Bib {
+            project,
+            find: Some(find).filter(|f| *f != "-"),
+            page: page(limit, offset)?,
+        },
+        ["inbox", offset] => Query::Inbox { offset: number(offset)? },
+        ["pdf", uid, offset] => Query::Pdf { uid, offset: number(offset)? },
         _ => return Err("invalid query".into()),
     })
 }

@@ -402,3 +402,105 @@ fn receipts_keep_exact_values_and_need_a_writable_session() {
     assert_eq!([nul.json], t.raw(json).as_slice());
     t.quiet();
 }
+
+/// The frame of a PDF, which is all that is checked.
+fn paper(text: &str) -> Vec<u8> {
+    format!("%PDF-1.4\n% {text}\nstartxref\n9\n%%EOF\n").into_bytes()
+}
+fn attachment(work: &Receipt, digest: &str) -> String {
+    record("note", "PDF", &format!(r#","body":{{"pdf":{{"name":"a.pdf","sha256":"{digest}"}}}}{}"#, pin("context", work)))
+}
+
+#[test]
+fn digests_match_the_published_ones() {
+    let digest = |data: &[u8]| papers::sha256(data);
+    assert_eq!(digest(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert_eq!(digest(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    let long = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    assert_eq!(digest(long), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    assert_eq!(
+        digest(&vec![b'a'; 1_000_000]),
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
+}
+
+#[test]
+fn an_attachment_is_stored_with_its_record_or_not_at_all() {
+    let t = Temp::store("attach");
+    let demo = Some("demo");
+    committed(t.put(None, "seed", &self::demo("note", "seed", "")));
+    let work = committed(t.put(demo, "work", &record("work", "paper", "")));
+    let inbox = t.dir().join("inbox/demo");
+    fs::create_dir_all(&inbox).unwrap();
+    let data = paper("one");
+    fs::write(inbox.join("a.pdf"), &data).unwrap();
+    let digest = papers::sha256(&data);
+    let input = attachment(&work, &digest);
+    let attach = |request: &str, input: &str| t.open(demo).acting(Act::Attach).write(request, input);
+    let count = || t.raw("SELECT count(*) FROM document; SELECT count(*) FROM attachment");
+
+    // A failed commit leaves only the file, which no record lists and the retry uses.
+    let before = t.counts();
+    let full = t.open(demo).acting(Act::Attach).write_with("a", &input, |_| Err(fault(5)));
+    assert_eq!(code(&full), Some(5));
+    assert_eq!((t.counts(), count()), (before, vec!["0".into(), "0".into()]));
+    let saved = t.dir().join("documents").join(&digest);
+    assert_eq!(fs::read(&saved).unwrap(), data);
+    let done = committed(attach("a", &input));
+    assert_eq!(count(), ["1", "1"]);
+    // A lost reply is settled by the same request, without the inbox.
+    fs::remove_dir_all(t.dir().join("inbox")).unwrap();
+    assert_eq!(attach("a", &input), Outcome::Replayed(done.clone()));
+    assert!(t.read(None, Query::Doctor).is_ok());
+
+    // Only a new note with exactly this content is an attachment.
+    let context = pin("context", &work);
+    let revision = format!(r#","uid":"{}","expected":1}}"#, done.uid);
+    for bad in [
+        record("note", "x", &context),
+        input.replace("note", "question"),
+        input.replace(&digest, &digest.to_uppercase()),
+        input.replace(&digest, "../../store.db"),
+        input.replace(r#""name":"#, r#""path":"#),
+        input.replace(r#"{"pdf""#, r#"{"more":1,"pdf""#),
+        attachment(&done, &digest),
+        format!("{}{revision}", &input[..input.len() - 1]),
+    ] {
+        assert_eq!(attach("bad", &bad), Outcome::Rejected("invalid attachment".into()), "{bad}");
+    }
+    t.quiet();
+    // Neither a reader nor an unscoped session sees the inbox.
+    assert!(t.read(demo, Query::Inbox { offset: 0 }).is_err());
+    assert!(t.open(None).read(Query::Inbox { offset: 0 }).is_err());
+    let end = Query::Pdf { uid: &done.uid, offset: data.len() + 1 };
+    assert_eq!(t.read(demo, end), Err("number out of range".into()));
+    fs::remove_file(saved).unwrap();
+    assert_eq!(t.read(None, Query::Doctor), Err("document missing or damaged".into()));
+}
+
+#[test]
+fn entries_are_checked_whatever_the_client_sends() {
+    let t = Temp::store("cite");
+    let demo = Some("demo");
+    committed(t.put(None, "seed", &self::demo("note", "seed", "")));
+    let cite = |request: &str, input: &str| t.open(demo).acting(Act::Cite).write(request, input);
+    let entry = |more: &str| record("work", "x", &format!(r#","body":{{"csl":{{"type":"book","title":"Synthetic"{more}}}}}"#));
+    let first = committed(cite("a", &entry(r#","DOI":"10.5555/a""#)));
+    let before = t.counts();
+    for bad in [
+        record("work", "x", ""),
+        entry("").replace(r#""book","title":"Synthetic""#, r#""book","title":"Other""#),
+        entry("").replace("csl", "cls"),
+        entry(r#","DOI":"10.5555/A""#),
+        entry(r#","DOI":"https://doi.org/10.5555/b""#),
+        entry(r#","DOI":["10.5555/b"]"#),
+        entry(r#","citation-key":1"#),
+        entry("").replace("work", "question"),
+        entry("").replace("work", "note"),
+    ] {
+        assert_eq!(cite("bad", &bad), Outcome::Rejected("invalid entry".into()), "{bad}");
+    }
+    let same = Error { code: None, text: format!("DUPLICATE DOI: {}", first.uid) };
+    assert_eq!(cite("b", &entry(r#","DOI":"10.5555/a""#)), Outcome::Rejected(same));
+    assert_eq!(t.counts(), before);
+}

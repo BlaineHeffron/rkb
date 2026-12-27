@@ -193,6 +193,33 @@ write on, the two differ.
 a restored one. In an older copy, a retry of a later write is not recognized: it is stored as a new record with another
 UID. If the current store is lost, search the restored one and decide by reading, instead of sending old requests again.
 
+## Upgrade and go back
+
+No release so far has changed the schema, including the one that added [PDFs and bibliography](README.md#pdfs-and-bibliography).
+
+1. Stop the queue, [back up](#back-up-and-restore), and keep the old programs.
+2. Replace `rkb`, `rkb-queue` and all the tools together. An older queue refuses the new requests, which agents then see
+   as failed or unknown.
+3. Run `doctor`. It now also reads every document. `document missing or damaged` means that a file in `documents` is not
+   what the store lists, perhaps since long before the upgrade.
+4. Start and open as usual, and make an [inbox](README.md#from-a-pdf-to-a-citation) for each project that needs one.
+
+To go back, stop the queue and use the old programs with the same store. Entries and attachments then are ordinary works
+and notes. With those programs, do not revise them: they do not apply the rules for entries.
+
+**If `doctor` reports a document,** the records are not affected. Do not start the queue. Find the damaged file: its
+name is its SHA-256 digest.
+
+```sh
+(cd "$STORE/documents" && for f in *; do echo "$f  $f"; done | sha256sum --quiet -c)
+```
+
+A missing file is not shown there, but a backup stops at it and names it. Take that file from the `documents` of a backup,
+or from the original PDF, whose digest must be the same. Copy it to `$STORE/documents/DIGEST`, and run `doctor` again.
+
+**After an interrupted attachment** nothing needs repair. The agent sends the same request again. A file `part-...` or
+one that no record lists may stay in `documents`. It does no harm.
+
 ## Rehearse
 
 ```sh

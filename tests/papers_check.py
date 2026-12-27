@@ -1,0 +1,506 @@
+"""Run with python3 -I -B tests/papers_check.py /absolute/path/to/rkb /absolute/path/to/rkb-queue.
+
+PDFs and bibliographies from end to end, through rkb-mcp and rkb-bib, directly and through the real queue. All papers,
+people and identifiers here are invented.
+"""
+import base64
+import concurrent.futures
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+PATIENCE = 40
+FAILED = "Local query failed."
+UNKNOWN = "Local write failed or its outcome is unknown. Retry with the same request_id and record."
+CONFLICT = "CONFLICT: stale revision, imported record or unknown id"
+rkb, queue = (str(Path(p).resolve()) for p in sys.argv[1:3])
+tools = Path(__file__).resolve().parent.parent / "tools"
+
+
+def paper(text, size=0):
+    """A small but real PDF with one page."""
+    stream = b"BT /F1 12 Tf 72 720 Td (" + text.encode() + b") Tj ET" + b" " * size
+    objects = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+               b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+               b"<</Length %d>>stream\n%s\nendstream" % (len(stream), stream),
+               b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+    data, places = b"%PDF-1.4\n", []
+    for i, body in enumerate(objects, 1):
+        places.append(len(data))
+        data += b"%d 0 obj%s endobj\n" % (i, body)
+    table = b"".join(b"%010d 00000 n \n" % x for x in places)
+    return data + b"xref\n0 6\n0000000000 65535 f \n" + table + b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % len(data)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def cli(*args, data=None, ok=True, home=None):
+    p = subprocess.run([rkb, "--store", str(home or store), *args], input=data, capture_output=True, timeout=PATIENCE)
+    assert (p.returncode == 0) == ok, p.stderr
+    return json.loads(p.stdout) if ok else p.stderr.decode()
+
+
+def line(stream):
+    assert select.select([stream], [], [], PATIENCE)[0], "no answer"
+    return stream.readline()
+
+
+class Server:
+    def __init__(self, *args, home=None):
+        env = {"PATH": os.defpath, "RKB_HOME": str(home or store)}
+        self.process = subprocess.Popen([sys.executable, "-I", "-S", "-B", str(tmp / "bin" / "rkb-mcp"), *args], env=env,
+                                        cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        servers.append(self)
+
+    def ask(self, method, params):
+        self.process.stdin.write(json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params)).encode() + b"\n")
+        self.process.stdin.flush()
+        reply = json.loads(line(self.process.stdout))
+        return reply.get("result", reply.get("error"))
+
+    def raw(self, name, /, **arguments):
+        return self.ask("tools/call", dict(name="rkb_" + name, arguments=arguments))
+
+    def call(self, name, /, **arguments):
+        """The rows of a result, the text of an error, or the code of a protocol error."""
+        reply = self.raw(name, **arguments)
+        if "code" in reply:
+            return reply["code"]
+        text = reply["content"][0]["text"]
+        return text if reply.get("isError") else json.loads(text)
+
+    def bib(self, find="-", slug="demo", **page):
+        return self.call("bib", project=slug, find=find, **page)
+
+    def one(self, find, slug="demo"):
+        (row,) = self.bib(find, slug)
+        return row
+
+
+def scoped(slug, *, write=True, socket=False, home=None):
+    args = ["--project", slug, *(["--allow-write"] if write else [])]
+    return Server(*(["--socket", str(run / "queue.sock")] if socket else []), *args, home=home)
+
+
+class Queue:
+    def __init__(self, store):
+        self.process = subprocess.Popen(
+            [queue, "--store", str(store), "--socket-dir", str(run), "--peer-uid", str(os.getuid()), "--write", "demo",
+             "--write", "other", "--read", "shelf"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        assert line(self.process.stdout) == b"ready, every project is held\n"
+        for slug in ("demo", "other", "shelf"):
+            self.tell("open " + slug, "open " + slug)
+
+    def tell(self, command, answer=None):
+        self.process.stdin.write(command.encode() + b"\n")
+        self.process.stdin.flush()
+        said = line(self.process.stdout).decode().strip()
+        assert answer is None or said == answer, said
+        return said
+
+    def hold(self, slug):
+        while self.tell("hold " + slug) != "drained " + slug:
+            pass
+
+    def stop(self):
+        self.tell("stop", "stopped")
+        assert self.process.wait(PATIENCE) == 0
+
+
+def content(home):
+    db = sqlite3.connect(home / "store.db")
+    try:
+        return list(db.iterdump())
+    finally:
+        db.close()
+
+
+def saved(home):
+    folder = home / "documents"
+    return {p.name: p.read_bytes() for p in folder.iterdir()} if folder.exists() else {}
+
+
+def fetch(server, uid):
+    reply = server.raw("pdf", uid=uid)
+    (row,), resource = json.loads(reply["content"][0]["text"]), reply["content"][1]["resource"]
+    data = base64.b64decode(resource["blob"], validate=True)
+    assert resource["mimeType"] == "application/pdf" and row == dict(uid=uid, sha256=sha(data), size=len(data))
+    return data
+
+
+def person(family, given):
+    return dict(family=family, given=given)
+
+
+ALPHA = paper("Invented alpha result")
+LARGE = paper("Invented large scan", 1_400_000)
+ENTRY = {"type": "article-journal", "title": "Drift of an invented detector", "author": [
+             person("Zeta", "Ann"), person("Alpha", "Bo"), {"literal": "The Synthetic and Imaginary Group"}],
+         "issued": {"date-parts": [[2021, 4]]}, "container-title": "Journal of Made-up Results", "volume": "7",
+         "issue": "2", "page": "11-19", "DOI": "10.5555/demo.1", "URL": "https://example.invalid/demo-1",
+         "citation-key": "zeta2021drift", "abstract": "Quokka calibration, 100% invented."}
+os.umask(0o077)
+with tempfile.TemporaryDirectory() as name:
+    tmp = Path(name).resolve()
+    store, run, servers = tmp / "store", tmp / "run", []
+    (tmp / "bin").mkdir()
+    for tool in ("rkb-mcp", "rkb-archive", "rkb-split", "rkb-bib"):
+        shutil.copyfile(tools / tool, tmp / "bin" / tool)
+        (tmp / "bin" / tool).chmod(0o700)
+    shutil.copy(rkb, tmp / "bin" / "rkb")
+    cli("init")
+    for slug in ("demo", "other", "shelf"):
+        cli("write", "seed-" + slug, data=json.dumps(dict(project=slug, kind="question", title="seed", text="seed")).encode())
+    # A library as an earlier version left it: an imported work with details of its own, one with a PDF, and a plain work.
+    db = sqlite3.connect(store / "store.db", isolation_level=None)
+    db.execute("pragma foreign_keys=on")
+    db.execute("begin")
+    OLD = paper("Imported with its import")
+    db.execute("insert into document values(?,?)", (sha(OLD), len(OLD)))
+    for item, title, body in (("Z1", "An imported report", {"DOI": "https://doi.org/10.5555/IMPORTED", "creators": ["x"]}),
+                              ("Z2", "Imported with a file", {"DOI": "none known"})):
+        number = db.execute("insert into record(project,kind,origin,external) values('demo','work','zotero',?)",
+                            (item,)).lastrowid
+        db.execute("insert into revision values(?,1,?,?,?,'2020-01-02T03:04:05.678Z')",
+                   (number, title, "Wombat import", json.dumps(body)))
+    db.execute("insert into attachment values(?,?)", (number, sha(OLD)))
+    db.execute("insert into imported values('demo','print')")
+    db.execute("commit")
+    imported = "select r.*,v.*,a.digest from record r join revision v using(id) left join attachment a using(id) where origin='zotero'"
+    history = db.execute(imported).fetchall()
+    db.close()
+    (store / "documents").mkdir()
+    (store / "documents" / sha(OLD)).write_bytes(OLD)
+    plain = cli("--project", "demo", "--allow-write", "write", "plain", data=json.dumps(
+        dict(kind="work", title="Plain work", text="Kept words", body={"kept": 1})).encode())[0]
+    inbox = store / "inbox" / "demo"
+    inbox.mkdir(parents=True)
+    (store / "inbox" / "other").mkdir()
+
+    # The whole workflow through the queue, with each step sent twice.
+    service = Queue(store)
+    author, reader = scoped("demo", socket=True), scoped("demo", write=False, socket=True)
+    other = scoped("other", socket=True)
+
+    def twice(name, server=None, /, **arguments):
+        first = (server or author).call(name, **arguments)
+        assert type(first) is list and (server or author).call(name, **arguments) == first, first
+        return first[0]
+
+    assert author.call("inbox") == []
+    (inbox / "alpha.pdf").write_bytes(ALPHA)
+    (waiting,) = author.call("inbox")
+    assert waiting == dict(name="alpha.pdf", size=len(ALPHA), sha256=sha(ALPHA), problem=None, works=[])
+    work = twice("cite", request_id="cite-1", entry=ENTRY)
+    note = twice("attach", request_id="pdf-1", work=work, name="alpha.pdf", sha256=sha(ALPHA))
+    row = reader.one("10.5555/DEMO.1")
+    assert row == dict(uid=work["uid"], revision=1, origin="local", entry=work, csl=ENTRY,
+                       pdfs=[dict(uid=note["uid"], title="alpha.pdf", sha256=sha(ALPHA), size=len(ALPHA))])
+    assert [a.get("family") for a in row["csl"]["author"]] == ["Zeta", "Alpha", None]
+    for find in (work["uid"], "zeta2021drift", "https://doi.org/10.5555/demo.1", "quokka calibration", "Alpha, Bo", "doi:10.5555/demo.1"):
+        assert reader.bib(find) == [row], find
+    assert reader.bib("nothing like it") == [] and reader.call("search", project="demo", phrase="Made-up Results")
+    assert fetch(reader, note["uid"]) == ALPHA and saved(store)[sha(ALPHA)] == ALPHA
+    assert author.call("inbox")[0]["works"] == [work["uid"]]
+    (link,) = [x for x in reader.call("links", uid=work["uid"]) if x["uid"] == note["uid"]]
+    assert (link["direction"], link["relation"], link["stale"]) == ("in", "context", 0)
+    assert reader.call("show", uid=note["uid"])[0]["document"] == sha(ALPHA)
+    # The original stays in the inbox. Once it is gone, a retry and a second work still find the stored copy.
+    assert (inbox / "alpha.pdf").read_bytes() == ALPHA
+    (inbox / "alpha.pdf").unlink()
+    assert author.call("attach", request_id="pdf-1", work=work, name="alpha.pdf", sha256=sha(ALPHA)) == [note]
+    second = twice("cite", request_id="cite-2", entry=dict(title="A companion", DOI="10.5555/demo.2"))
+    twice("attach", request_id="pdf-2", work=second, name="alpha.pdf", sha256=sha(ALPHA))
+    assert author.call("attach", request_id="pdf-3", work=work, name="alpha.pdf", sha256=sha(ALPHA)) == (
+        "PDF is already attached to this work")
+    assert sorted(saved(store)) == sorted([sha(ALPHA), sha(OLD)])
+    # More than one part, and a PDF that the import brought.
+    (inbox / "large.pdf").write_bytes(LARGE)
+    big = twice("attach", request_id="pdf-4", work=second, name="large.pdf", sha256=sha(LARGE))
+    assert fetch(reader, big["uid"]) == LARGE and len(reader.one("10.5555/demo.2")["pdfs"]) == 2
+    assert fetch(reader, reader.one("Imported with a file")["uid"]) == OLD
+    print("PASS ingestion: inbox, attachment, retries, deduplication, discovery and retrieval through the queue")
+
+    # Edits keep the work's identity, its PDF and its history.
+    edited = dict(ENTRY, title="Drift of an invented detector, corrected", issued={"date-parts": [["2022", "5", "1"]]})
+    changed = twice("cite", request_id="edit-1", entry=edited, uid=work["uid"], expected=1)
+    assert changed == dict(work, revision=2)
+    assert author.call("cite", request_id="edit-2", entry=edited, uid=work["uid"], expected=1) == CONFLICT
+    row = reader.one("zeta2021drift")
+    assert row["entry"] == changed and row["csl"]["issued"] == {"date-parts": [[2022, 5, 1]]} and len(row["pdfs"]) == 1
+    assert author.call("attach", request_id="stale", work=work, name="alpha.pdf", sha256=sha(ALPHA)) == "invalid or stale pin"
+
+    def refused(entry, text, **more):
+        assert author.call("cite", request_id="refused", entry=entry, **more) == text, entry
+
+    # Duplicates are named, with what differs.
+    refused(dict(title="Something else", DOI="HTTPS://DX.DOI.ORG/10.5555/Demo.1", publisher="P"),
+            f"DUPLICATE DOI: {work['uid']}; conflicting: title")
+    refused(dict(title="New", **{"citation-key": "Zeta2021Drift"}),
+            f"DUPLICATE citation key: {work['uid']}; conflicting: title, citation-key")
+    refused(dict(title="A  Companion!", author=[person("Q", "R")]), f"DUPLICATE title: {second['uid']}; conflicting: title; missing there: author")
+    refused(dict(title="An imported report", DOI="10.5555/imported"),
+            f"DUPLICATE DOI: {reader.one('10.5555/imported')['uid']}; conflicting: DOI")
+    # Different DOIs or years are different works, and so are those that somebody has told apart.
+    assert twice("cite", request_id="c-1", entry=dict(title="A companion", DOI="10.5555/demo.3"))
+    caf = twice("cite", request_id="c-2", entry=dict(title="Caf\u00e9 notes", issued={"raw": "1999"}))
+    assert twice("cite", request_id="c-3", entry=dict(title="Caf\u00e9 notes", issued={"literal": "2001-02"}))
+    refused(dict(title="Cafe\u0301 notes"), f"DUPLICATE title: {min(x['uid'] for x in reader.bib('notes'))}")
+    apart = twice("cite", request_id="c-4", entry=dict(title="Cafe\u0301 notes"),
+                  distinct_from=[x["uid"] for x in reader.bib("notes")])
+    assert twice("cite", request_id="c-5", entry=dict(title="Caf\u00e9 notes", issued={"raw": "1999"}, volume=3), uid=caf["uid"],
+                 expected=1)["revision"] == 2
+    for bad, why in (
+            ({}, "title is required"), (dict(title=" "), "title is required"), (dict(title=["x"]), "title must be text"),
+            (dict(title="x", DOI="11.1/x"), "DOI is not valid"), (dict(title="x", DOI="see 10.5555/x"), "DOI is not valid"),
+            (dict(title="x", URL="file:///etc/hostname"), "URL must be an http or https link"),
+            (dict(title="x", author="A. Body"), "author must be a list of {family, given} or {literal}"),
+            (dict(title="x", author=[{"given": "A"}]), "author must be a list of {family, given} or {literal}"),
+            (dict(title="x", issued={"date-parts": [["soon"]]}), "issued needs whole numbers in date-parts"),
+            (dict(title="x", issued={"date-parts": [[2020, 40]]}), "issued has an impossible date"),
+            (dict(title="x", type="No Type"), "type is not a CSL type"),
+            (dict(title="x", **{"citation-key": "a b"}), "citation-key has a character that citation tools do not accept")):
+        refused(bad, "Invalid entry: " + why)
+    refused(dict(title="x", note="a\0b"), "invalid JSON")
+    for extra in (dict(path="/etc/hostname"), dict(uid=work["uid"]), dict(distinct_from=["x"]),
+                  dict(about=work, pins=[]), dict(about=dict(work, rel="context"))):
+        assert author.call("cite", request_id="refused", entry=dict(title="x"), **extra) == -32602, extra
+
+    # An imported or plain work gets its entry from a note, and stays as it is.
+    old = reader.one("An imported report")
+    assert old["entry"] is None and old["csl"] == dict(title="An imported report", DOI="https://doi.org/10.5555/IMPORTED")
+    target = dict(uid=old["uid"], revision=1)
+    full = dict(title="An imported report", DOI="10.5555/imported", author=[person("Old", "Io")], type="report")
+    refused(full, CONFLICT, uid=old["uid"], expected=1)
+    about = twice("cite", request_id="about-1", entry=full, about=target)
+    refused(full, "work already has an entry, revise that", about=target)
+    refused(full, "work already has an entry, revise that", about=changed)
+    fixed = twice("cite", request_id="about-2", entry=dict(full, publisher="Synthetic Press"), about=target, uid=about["uid"], expected=1)
+    twice("attach", request_id="about-3", work=target, name="large.pdf", sha256=sha(LARGE))
+    row = reader.one("10.5555/imported")
+    assert (row["uid"], row["revision"], row["origin"], row["entry"]) == (old["uid"], 1, "zotero", fixed)
+    assert row["csl"]["publisher"] == "Synthetic Press" and [p["sha256"] for p in row["pdfs"]] == [sha(LARGE)]
+    assert reader.bib("Old, Io") == [row]
+    refused(dict(title="Plain work"), "record is not an entry, describe the work with about", uid=plain["uid"], expected=1)
+    twice("cite", request_id="about-4", entry=dict(title="Plain work"), about=plain)
+    assert reader.call("show", uid=plain["uid"])[0]["body"] == {"kept": 1}
+    # A plain write cannot pass as an attachment.
+    pdf = dict(kind="note", title="alpha.pdf", text="PDF of the linked work", body={"pdf": dict(name="alpha.pdf", sha256=sha(ALPHA))},
+               pins=[dict(plain, rel="context")])
+    assert author.call("write", request_id="posed", record=pdf)[0]["revision"] == 1
+    assert author.call("attach", request_id="posed", work=plain, name="alpha.pdf", sha256=sha(ALPHA)) == (
+        "request id reused with different data")
+    assert reader.one("Plain work")["pdfs"] == []
+    print("PASS bibliography: identity, edits, conflicts, named duplicates, invalid entries, imported and plain works")
+
+    # Import reports on each item, and a retry finds what is stored.
+    batch = [dict(id="mora2018", type="book", title="Moraines & 50% {invented}", author=[{"family": "Mora", "given": "Li",
+                  "non-dropping-particle": "de"}, person("Rock and Sons", "")], issued={"date-parts": [["2018"]]},
+                  publisher="Synthetic_Press", custom={"kept": [1, "2.50"]}),
+             dict(id=17, title="Again", DOI="10.5555/demo.1"), dict(id="x", DOI="10.5555/none"),
+             dict(id="http://example.invalid/items/5", type="chapter", title="Without a key", issued={"date-parts": [[None]]})]
+    result = author.call("import", request_id="batch", items=batch)
+    assert [r.get("revision") for r in result] == [1, None, None, 1] and result[2]["error"] == "Invalid entry: title is required"
+    assert result[1]["error"] == f"DUPLICATE DOI: {work['uid']}; conflicting: title"
+    assert author.call("import", request_id="batch", items=batch) == result
+    assert author.call("import", request_id="many", items=[{}] * 51) == -32602
+    mora = reader.one("mora2018")
+    assert mora["csl"] == dict({k: v for k, v in batch[0].items() if k != "id"}, issued={"date-parts": [[2018]]}, **{"citation-key": "mora2018"})
+    assert "citation-key" not in reader.one("Without a key")["csl"]
+
+    def exported(server, form, **page):
+        reply = server.raw("export", project="demo", format=form, **page)
+        return reply["content"][0]["text"], json.loads(reply["content"][1]["text"])
+
+    text, report = exported(reader, "bibtex", limit=50)
+    assert report["entries"] == len(reader.bib(limit=50)) == text.count("\n}\n") and not report["skipped"] and report["next_offset"] is None
+    assert "@book{mora2018,\n  author = {de Mora, Li and {Rock and Sons}},\n  title = {{Moraines \\& 50\\% \\{invented\\}}},\n" in text
+    assert "publisher = {Synthetic\\_Press}" in text and "pages = {11--19}" in text and "month = {5}" in text
+    assert "author = {Zeta, Ann and Alpha, Bo and {The Synthetic and Imaginary Group}}" in text
+    assert "doi = {10.5555/demo.1}" in text and text.count("{") == text.count("}")
+    assert report["missing"][mora["uid"]] == ["DOI", "URL"]
+    keys = re.findall(r"^@\w+\{(.*),$", text, re.M)
+    assert len(set(keys)) == report["entries"]
+    text, report = exported(reader, "csl-json", limit=3)
+    assert report["next_offset"] == 3 and len(json.loads(text)) == 3
+
+    # Domains stay apart: nothing tells that another project has the same paper, entry or file.
+    alone = twice("cite", other, request_id="cite-1", entry=ENTRY)
+    assert alone["uid"] != work["uid"] and other.bib(work["uid"], "other") == [] and other.bib("-", "demo") == -32602
+    assert other.call("pdf", uid=note["uid"]) == [] and other.call("inbox") == []
+    assert other.call("attach", request_id="x", work=alone, name="alpha.pdf", sha256=sha(ALPHA)) == "PDF is not in the inbox"
+    assert other.call("attach", request_id="x", work=work, name="alpha.pdf", sha256=sha(ALPHA)) == "invalid or stale pin"
+    (store / "inbox" / "other" / "same.pdf").write_bytes(ALPHA)
+    assert other.call("inbox")[0]["works"] == []
+    twice("attach", other, request_id="x", work=alone, name="same.pdf", sha256=sha(ALPHA))
+    assert len(saved(store)) == 3
+
+    # Malformed files and names never get in.
+    outside = tmp / "outside.pdf"
+    outside.write_bytes(ALPHA)
+    (inbox / "text.pdf").write_bytes(b"plain text")
+    (inbox / "empty.pdf").touch()
+    (inbox / "cut.pdf").write_bytes(paper("cut")[:-40])
+    (inbox / "link.pdf").symlink_to(outside)
+    os.link(outside, inbox / "hard.pdf")
+    os.mkfifo(inbox / "pipe.pdf")
+    (inbox / "folder.pdf").mkdir()
+    (inbox / ".hidden.pdf").write_bytes(ALPHA)
+    (inbox / "notes.txt").write_bytes(ALPHA)
+    with open(inbox / "huge.pdf", "wb") as f:
+        f.truncate((64 << 20) + 1)
+    odd = "linked, special or unreadable file"
+    found = {r["name"]: r["problem"] for page in (0, 10) for r in author.call("inbox", offset=page)}
+    assert found == {"text.pdf": "not a PDF", "empty.pdf": "not a PDF", "cut.pdf": "incomplete PDF", "huge.pdf": "PDF is too large",
+                     "large.pdf": None, "link.pdf": odd, "hard.pdf": odd, "pipe.pdf": odd, "folder.pdf": odd}, found
+    fresh, state = paper("never stored"), content(store)
+
+    def attach(name, digest=sha(fresh)):
+        return author.call("attach", request_id="refused", work=changed, name=name, sha256=digest)
+
+    for name, why in found.items():
+        assert attach(name) == (why or "PDF in the inbox has changed"), name
+    outside.unlink()
+    outside.write_bytes(fresh)
+    for name in ("../../../outside.pdf", str(outside), "../other/same.pdf", ".hidden.pdf", "notes.txt", "none.pdf", "a\tb.pdf"):
+        assert attach(name) == "PDF is not in the inbox", name
+    for digest in ("", "x" * 64, sha(fresh).upper(), "../" + sha(fresh)):
+        assert attach("large.pdf", digest) == -32602
+    assert content(store) == state and len(saved(store)) == 3
+
+    # Readers can query and export, but not change anything, whichever permission is missing.
+    listed = [t["name"] for t in reader.ask("tools/list", {})["tools"]]
+    assert listed[5:] == ["rkb_bib", "rkb_export", "rkb_pdf"]
+    for name in ("cite", "import", "attach", "inbox", "write"):
+        assert reader.call(name) == -32602
+    blocked = scoped("shelf", socket=True)
+    assert blocked.process.wait(PATIENCE) == 1
+    servers.remove(blocked)
+    # A hold stops everything at once, and nothing goes around it.
+    service.hold("demo")
+    assert author.call("cite", request_id="held", entry=dict(title="Held")) == UNKNOWN
+    assert author.call("attach", request_id="held-2", work=changed, name="large.pdf", sha256=sha(LARGE)) == UNKNOWN
+    held = author.raw("import", request_id="held-3", items=[dict(title="Held"), dict(title="Too")])
+    assert held["isError"] and len(json.loads(held["content"][0]["text"])) == 1
+    assert reader.bib() == reader.call("pdf", uid=note["uid"]) == author.call("inbox") == FAILED
+    assert content(store) == state
+    service.tell("open demo", "open demo")
+    assert twice("cite", request_id="held", entry=dict(title="Held"))["revision"] == 1
+    # Several agents enter one paper: one work, and the others are told which.
+    team = [scoped("demo", socket=True) for _ in range(4)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        ends = list(pool.map(lambda i: team[i].call("cite", request_id=f"race-{i}", entry=dict(title="Raced", DOI="10.5555/race")), range(4)))
+    (won,) = [x[0] for x in ends if type(x) is list]
+    assert sum(x == f"DUPLICATE DOI: {won['uid']}" for x in ends) == 3, ends
+    print("PASS exchange, domain separation, malformed files, denial, hold and concurrent entries")
+
+    # A killed queue: what was stored is found again with the same request.
+    (inbox / "fresh.pdf").write_bytes(fresh)
+    service.process.kill()
+    service.process.wait()
+    assert author.call("attach", request_id="crash", work=changed, name="fresh.pdf", sha256=sha(fresh)) == UNKNOWN
+    shutil.rmtree(run)
+    # An interrupted copy, or a whole one that no record lists, is no obstacle.
+    (store / "documents" / f"part-{sha(fresh)}").write_bytes(b"half")
+    service = Queue(store)
+    crash = twice("attach", request_id="crash", work=changed, name="fresh.pdf", sha256=sha(fresh))
+    assert fetch(reader, crash["uid"]) == fresh and not [n for n in saved(store) if n.startswith("part-")]
+    orphan = paper("orphan")
+    (inbox / "orphan.pdf").write_bytes(orphan)
+    (store / "documents" / sha(orphan)).write_bytes(orphan[:-1])
+    unlisted = dict(request_id="orphan", work=changed, name="orphan.pdf", sha256=sha(orphan))
+    assert author.call("attach", **unlisted) == "stored PDF is missing or damaged"
+    (store / "documents" / sha(orphan)).write_bytes(orphan)
+    orphaned = twice("attach", **unlisted)
+    # The disk refuses the file: nothing is stored, the queue goes on, and the same request works later.
+    if os.geteuid() != 0:
+        blocked = paper("blocked")
+        (inbox / "blocked.pdf").write_bytes(blocked)
+        late = dict(request_id="late", work=changed, name="blocked.pdf", sha256=sha(blocked))
+        state = content(store)
+        (store / "documents").chmod(0o500)
+        assert author.call("attach", **late) == "cannot store the PDF"
+        (store / "documents").chmod(0o700)
+        assert content(store) == state and sha(blocked) not in saved(store)
+        twice("attach", **late)
+    # Damage is never returned as the paper, and doctor finds it.
+    place = store / "documents" / sha(fresh)
+    for damage in (fresh[:-1], fresh[:-1] + b"X", None):
+        place.unlink()
+        if damage is not None:
+            place.write_bytes(damage)
+        assert author.call("pdf", uid=crash["uid"]) == FAILED
+        assert cli("doctor", ok=False) == "rkb: document missing or damaged\n"
+    place.write_bytes(fresh)
+    assert fetch(reader, crash["uid"]) == fresh
+    service.stop()
+    assert cli("doctor")[0]["documents"] == len(saved(store))
+    db = sqlite3.connect(store / "store.db")
+    assert db.execute(imported).fetchall() == history
+    assert db.execute("pragma user_version").fetchone() == (1,)
+    db.close()
+    print("PASS interruptions: kill, partial and unlisted files, refused storage, damage and unchanged imports")
+
+    # Without the queue, the same answers and the same receipts.
+    direct = scoped("demo")
+    assert direct.call("cite", request_id="cite-1", entry=ENTRY) == [work] and fetch(direct, big["uid"]) == LARGE
+    assert direct.call("attach", request_id="crash", work=changed, name="fresh.pdf", sha256=sha(fresh)) == [crash]
+    rows = direct.bib(limit=50)
+    assert len(rows) == 13, len(rows)
+    for args in (["cite", "x"], ["attach", "x"], ["inbox"], ["--project", "demo", "cite", "x"], ["--project", "demo", "inbox"]):
+        cli(*args, data=b"{}", ok=False)
+    text = exported(direct, "bibtex", limit=50)
+
+    def tool(name, *args, status=0, home=store):
+        p = subprocess.run([str(tmp / "bin" / name), *map(str, args)], capture_output=True, text=True, timeout=PATIENCE,
+                           env={"PATH": os.defpath, "RKB_HOME": str(home)})
+        assert p.returncode == status, (p.stdout, p.stderr)
+        return p.stdout
+
+    # A backup has everything but the inbox. Restored, it answers alike and knows the same requests.
+    tool("rkb-archive", "backup", store, tmp / "backup")
+    tool("rkb-archive", "restore", tmp / "backup", tmp / "restored")
+    again = scoped("demo", home=tmp / "restored")
+    assert saved(tmp / "restored") == saved(store) and not (tmp / "restored" / "inbox").exists()
+    assert again.bib(limit=50) == rows and exported(again, "bibtex", limit=50) == text and fetch(again, note["uid"]) == ALPHA
+    assert again.call("attach", request_id="pdf-1", work=work, name="alpha.pdf", sha256=sha(ALPHA)) == [note]
+    assert cli("doctor", home=tmp / "restored") == cli("doctor")
+    # Split stores each have their own entries, files and receipts.
+    tool("rkb-split", tmp / "backup", tmp / "domains")
+    half, rest = scoped("demo", home=tmp / "domains" / "demo"), scoped("other", home=tmp / "domains" / "other")
+    assert half.bib(limit=50) == rows and fetch(half, orphaned["uid"]) == orphan
+    assert half.call("cite", request_id="about-1", entry=full, about=target) == [about]
+    assert set(saved(tmp / "domains" / "other")) == {sha(ALPHA)} and len(rest.bib(slug="other")) == 1
+
+    # A whole bibliography as files, to another store and back. Works with one title are told apart only by hand.
+    exports = tool("rkb-bib", "export", "csl-json", "--", "--project", "demo")
+    (tmp / "items.json").write_text(exports)
+    cli("init", home=tmp / "new")
+    cli("write", "seed", data=b'{"project":"demo","kind":"question","title":"seed","text":"seed"}', home=tmp / "new")
+    load = ("rkb-bib", "import", "load", tmp / "items.json", "--", "--project", "demo")
+    tool(*load, status=1, home=tmp / "new")
+    results = [json.loads(x) for x in tool(*load, "--allow-write", status=1, home=tmp / "new").splitlines()]
+    left = {r["item"]: r["error"] for r in results if "error" in r}
+    assert left and all("DUPLICATE title" in x and json.loads(exports)[i]["title"] == "Caf\u00e9 notes" for i, x in left.items())
+    back = json.loads(tool("rkb-bib", "export", "csl-json", "--", "--project", "demo", home=tmp / "new"))
+
+    def known(items):
+        return sorted(json.dumps({k: v for k, v in x.items() if k != "id"}, sort_keys=True) for x in items)
+
+    assert known(back) == known(x for i, x in enumerate(json.loads(exports)) if i not in left)
+    assert tool("rkb-bib", "export", "bibtex", "--", "--project", "demo").count("\n}\n") == len(rows)
+    print("PASS direct mode, backup, restore, split and file exchange: same entries, PDFs and receipts")
+    for server in servers:
+        server.process.stdin.close()
+        assert server.process.wait(PATIENCE) == 0 and server.process.stderr.read() == b""
+        server.process.stdout.close()

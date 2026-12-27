@@ -1,4 +1,4 @@
-use rkb::{create, Error, Outcome, Page, Query, Result, Session, MAX_INPUT};
+use rkb::{create, Act, Error, Outcome, Page, Query, Result, Session, MAX_INPUT};
 use std::{
     env,
     io::{self, Read, Write},
@@ -10,9 +10,13 @@ const HELP: &str = "rkb [--store DIR] [--project SLUG [--allow-write]] COMMAND
   search PROJECT PHRASE [KIND|-] [LIMIT] [OFFSET]
   list PROJECT KIND|- [LIMIT] [OFFSET]
   show UID [REVISION] | history UID | links UID [LIMIT] [OFFSET]
+  bib PROJECT UID|DOI|KEY|PHRASE|- [LIMIT] [OFFSET] | pdf UID [OFFSET]
   write REQUEST_ID  (one JSON object on standard input)
+  inbox [OFFSET] | cite REQUEST_ID | attach REQUEST_ID  (only with --allow-write; the last two as write)
 --project limits any command except init, doctor and write to one existing project
 --allow-write also permits write there, without a project field; otherwise it only goes with projects";
+/// The commands that need permission to write.
+const WRITERS: [&str; 4] = ["write", "cite", "attach", "inbox"];
 fn num(args: &[String], i: usize, default: usize) -> Result<usize> {
     match args.get(i) {
         Some(x) => Ok(x.parse().map_err(|_| "invalid integer")?),
@@ -74,11 +78,15 @@ fn run() -> Result<()> {
         args.remove(0);
         *option = Some(args.remove(0));
     }
-    if allow && (scope.is_none() || !["projects", "write"].contains(&args[0].as_str())) {
-        return Err("--allow-write needs --project SLUG, and projects or write".into());
+    if allow && (scope.is_none() || args[0] != "projects" && !WRITERS.contains(&args[0].as_str())) {
+        return Err("--allow-write needs --project SLUG, and projects or a command that writes".into());
     }
-    if scope.is_some() && !allow && ["init", "doctor", "write"].contains(&args[0].as_str()) {
+    let writes = WRITERS.contains(&args[0].as_str());
+    if scope.is_some() && !allow && (writes || ["init", "doctor"].contains(&args[0].as_str())) {
         return Err("command not available with --project".into());
+    }
+    if writes && args[0] != "write" && !allow {
+        return Err("command needs --project SLUG --allow-write".into());
     }
     let dir = if let Some(p) = store {
         PathBuf::from(p)
@@ -117,7 +125,19 @@ fn run() -> Result<()> {
             kind: kind(a, 3),
             page: page(a, 4)?,
         },
+        ("bib", 3..=5) => Query::Bib {
+            project: &a[1],
+            find: kind(a, 2),
+            page: page(a, 3)?,
+        },
+        ("inbox", 1..=2) => Query::Inbox { offset: num(a, 1, 0)? },
+        ("pdf", 2..=3) => Query::Pdf {
+            uid: &a[1],
+            offset: num(a, 2, 0)?,
+        },
         ("write", 2) => return print(&write(session, &a[1])?),
+        ("cite", 2) => return print(&write(session.acting(Act::Cite), &a[1])?),
+        ("attach", 2) => return print(&write(session.acting(Act::Attach), &a[1])?),
         _ => return Err(HELP.into()),
     };
     print(&session.read(query)?)
