@@ -508,7 +508,8 @@ const LINKED: &str = "SELECT e.dst FROM edge e JOIN record d ON d.id=e.dst WHERE
 /// twice, lost or moved to another work by it. Retries of earlier writes do not come here.
 pub fn guard(db: &Db) -> Result<()> {
     let yes = |sql: String| Ok::<_, Error>(db.one(&sql)? == "1");
-    let entry = yes("SELECT coalesce(json_type(j,'$.body.csl')='object' AND (j->>'kind'='work' OR (j->>'kind'='note'
+    // Whatever `csl` is, it makes this an entry, so that one of the wrong type is refused instead of passing as plain.
+    let entry = yes("SELECT coalesce(json_type(j,'$.body.csl') IS NOT NULL AND (j->>'kind'='work' OR (j->>'kind'='note'
         AND EXISTS (SELECT 1 FROM pins WHERE rel='context' AND dk='work'))),0) FROM input".into())?;
     if entry {
         return cite(db);

@@ -640,20 +640,24 @@ with tempfile.TemporaryDirectory() as name:
 
     # One set of rules for entries, whether they come from the CLI, directly or through the queue.
     strict = new("strict")
-    ancient = dict(kind="work", title="Cafe\u0301 of old", text="x", body={"csl": dict(type="book", title="Cafe\u0301 of old", author="A. Body")})
+    ancient = [dict(kind="work", title=title, text="x", body={"csl": csl}) for title, csl in (
+        ("Cafe\u0301 of old", dict(type="book", title="Cafe\u0301 of old", author="A. Body")), ("Listed", ["x"]))]
+    kept = []
     db = sqlite3.connect(strict / "store.db", isolation_level=None)
     db.execute("begin")
-    number = db.execute("insert into record(project,kind,origin) values('demo','work','local')").lastrowid
-    db.execute("insert into revision(id,n,title,text,body) values(?,1,?,?,?)", (number, ancient["title"], "x", json.dumps(ancient["body"])))
-    db.execute("insert into receipt values(?,?,?,1)", (b"4:demoancient", json.dumps(ancient, ensure_ascii=False, sort_keys=True), number))
+    for i, record in enumerate(ancient):
+        number = db.execute("insert into record(project,kind,origin) values('demo','work','local')").lastrowid
+        db.execute("insert into revision(id,n,title,text,body) values(?,1,?,?,?)", (number, record["title"], "x", json.dumps(record["body"])))
+        db.execute("insert into receipt values(?,?,?,1)",
+                   (b"4:demoancient-%d" % i, json.dumps(record, ensure_ascii=False, sort_keys=True), number))
+        kept += db.execute("select uid from record where id=?", (number,)).fetchone()
     db.execute("commit")
-    kept = db.execute("select uid from record where id=?", (number,)).fetchone()[0]
     db.close()
     service = Queue(strict)
     ways = [scoped("demo", home=strict), scoped("demo", socket=True)]
 
     def everywhere(csl, text, title=None):
-        record = dict(kind="work", title=title or csl.get("title", "x"), text="x", body={"csl": csl})
+        record = dict(kind="work", title=title or csl["title"], text="x", body={"csl": csl})
         assert cli("write", "bad", data=json.dumps(dict(record, project="demo")).encode(), ok=False, home=strict) == f"rkb: {text}\n", csl
         for way in ways:
             # rkb-mcp itself refuses blank text and numbers that it cannot read.
@@ -673,6 +677,19 @@ with tempfile.TemporaryDirectory() as name:
                   {"date-parts": [[]]}, {"date-parts": [["2020"]]}, {"date-parts": [[0]]}, {"date-parts": [[2020, 17]]}, {"date-parts": [[2020, 1, 32]]},
                   {"date-parts": [[2020, 1, 1, 1]]}, {"date-parts": [[1], [2], [3]]}, {"date-parts": None}))):
         everywhere(csl, "invalid entry")
+    # A csl of another type makes no plain work or note, which would escape the rules. Without csl it stays plain.
+    everything = len(ways[0].bib(limit=50))
+    for wrong in (["x"], [], "oops", "", None, 4, 1.5, True, False):
+        everywhere(wrong, "invalid entry", title="Caf\u00e9")
+        for way in ways:
+            assert way.call("write", request_id="bad", record=dict(kind="note", title="x", text="x", body={"csl": wrong},
+                                                                   pins=[dict(cafe, rel="context")])) == "invalid entry", wrong
+    assert len(ways[0].bib(limit=50)) == everything
+    aside = ways[0].call("write", request_id="aside", record=dict(kind="note", title="x", text="x", body={"csl": 4}))[0]
+    assert ways[1].call("write", request_id="aside-2", record=dict(kind="note", title="x", text="x", body={"csl": 4}, uid=aside["uid"], expected=1,
+                                                                   pins=[dict(cafe, rel="context")])) == "invalid entry"
+    simple = ways[0].call("write", request_id="simple", record=dict(kind="work", title="Simple", text="x", body={"more": None}))[0]
+    assert ways[0].one("Simple")["entry"] is None and ways[0].one(simple["uid"])["csl"] == {"title": "Simple"}
     # Numbers that Python could not read or write again would make an entry that cannot be exported.
     for value, text in (("1e999", "invalid entry"), ("-1e999", "invalid entry"), ("1" * 4301, "invalid entry"), ("[" * 401 + "]" * 401, "invalid entry"),
                         (r'[1.7e308,-1e-999,"1e999 \\","\"[",-%s]' % ("1" * 4300), None)):
@@ -695,11 +712,13 @@ with tempfile.TemporaryDirectory() as name:
         assert ways[1].call("write", request_id=f"again-{i}", record=again) == [dict(row, revision=2)]
     # A DOI that composes only in small letters is stored as ever, so that retries stay the same, but counts as one.
     assert ways[0].one("Capital")["csl"]["DOI"] == "10.5555.12/h\u0331" and ways[0].one("Wide")["csl"]["issued"] == {"date-parts": [[2020]]}
+    assert ways[0].one("Listed")["csl"] == {"title": "Listed"}
     everywhere(dict(type="book", title="Small", DOI="10.5555.12/\u1e96"), f"DUPLICATE DOI: {ways[0].one('Capital')['uid']}")
     # What was stored before still answers its own request, and counts as the same work.
     for way in ways:
-        assert way.call("write", request_id="ancient", record=ancient) == [dict(uid=kept, revision=1)]
-        assert way.call("cite", request_id="bad", entry=dict(title="Caf\u00e9 of old")).startswith(f"DUPLICATE title: {kept}")
+        for i, record in enumerate(ancient):
+            assert way.call("write", request_id=f"ancient-{i}", record=record) == [dict(uid=kept[i], revision=1)]
+        assert way.call("cite", request_id="bad", entry=dict(title="Caf\u00e9 of old")).startswith(f"DUPLICATE title: {kept[0]}")
     service.stop()
     print("PASS damaged links between projects, and one set of rules for entries on every path")
 
@@ -726,6 +745,9 @@ with tempfile.TemporaryDirectory() as name:
     (tmp / "mixed.json").write_text(json.dumps([7, dict(title="\ud800"), dict(title="Item B", x=float("nan")), dict(title="Item C")]))
     said = tool("rkb-bib", "import", "mixed-2", tmp / "mixed.json", "--", "--project", "demo", "--allow-write", status=1, home=moved)
     assert ["error" in json.loads(x) for x in said.splitlines()] == [True, True, True, False]
+    (tmp / "digits.json").write_text('[{"title":"Item D"},{"title":"Item E","issue":%s},{"title":"Item F"}]' % ("5" * 5000))
+    said = tool("rkb-bib", "import", "digits", tmp / "digits.json", "--", "--project", "demo", "--allow-write", status=1, home=moved)
+    assert ["error" in json.loads(x) for x in said.splitlines()] == [False, True, False]
     db = sqlite3.connect(moved / "store.db")
     for i, value in enumerate(("1" * 5000, "1e999")):
         db.execute("insert into record(project,kind,origin,external) values('demo','work','zotero',?)", (f"n{i}",))
@@ -734,7 +756,7 @@ with tempfile.TemporaryDirectory() as name:
     db.commit()
     db.close()
     _, report = exported(scoped("demo", home=moved), "csl-json", limit=50)
-    assert report["entries"] == 8 and len(report["skipped"]) == 2
+    assert report["entries"] == 10 and len(report["skipped"]) == 2
 
     # A work with many PDFs, and with very long titles for them, can still be found, listed in full and exported.
     crowd = new("crowd")

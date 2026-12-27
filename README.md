@@ -173,9 +173,10 @@ As for `rkb_write`, repeat the same call with the same `request_id` when an answ
   Repeat `about` when you edit such an entry. It cannot be moved to another work.
 - **With `rkb_write`, the queue or the command line** the same rules hold: a work with `csl` in its `body` is an entry, and
   cannot be a duplicate or stop being one. These ways do not tidy an entry as `rkb_cite` does. They answer `invalid entry`
-  unless it is as `rkb_cite` stores it: text in NFC, without `id` and empty or `null` fields, authors and other fields of
-  the types above, dates as whole numbers in `date-parts`, a DOI in lower case without a link, and only numbers that
-  `rkb-mcp` can read. Lists and objects may be nested 400 deep. Such records from earlier versions stay readable, count as
+  unless `csl` is an object without `id`, its text is in NFC (a DOI may have another form, but is compared in NFC), the
+  fields named for `rkb_cite` have the right types and are not `null`, text fields among them are not blank, dates are
+  whole numbers in `date-parts`, a DOI is in lower case without a link, and `rkb-mcp` can read every number. Empty
+  `author` and `issued`, and `null` in fields that RKB does not know, are accepted and left out of an export. Lists and objects may be nested 400 deep. Such records from earlier versions stay readable, count as
   duplicates in the same way, and their retries still give the original receipt.
 
 ### PDFs
@@ -203,7 +204,8 @@ rkb-bib export bibtex -- --socket "$RUN/queue.sock" --project demo > demo.bib
 
 A bibliography of any length works, because both send it in parts. If an entry changes between two parts of an export,
 `rkb-bib` stops with exit status 1 and writes nothing to standard output: run it again. Other records and PDFs may change
-meanwhile. An agent that puts pages of `rkb_export` together must check that all have the same `state`. One item can have about 0.5 MiB: its record is limited to
+meanwhile. An agent that puts pages of `rkb_export` together must check that all pages with works have the same `state`. An
+empty page, which may be the last, has none. One item can have about 0.5 MiB: its record is limited to
 1 MiB and holds an abstract twice, once to be searched. With
 `rkb_import` and `rkb_export` themselves, an agent must use fewer items or a smaller `limit` when a request exceeds 8 MiB
 or a result of the queue 2 MiB.
