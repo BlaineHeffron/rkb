@@ -276,7 +276,7 @@ with tempfile.TemporaryDirectory() as tmp:
         replies = [through.ask(*x) for x in asked]
         assert replies == [direct.ask(*x) for x in asked]
         assert replies[0]["capabilities"] == {"tools": {}, "experimental": {"rkb/project-scope": scope}}
-        assert len(replies[2]["tools"]) == (6 if extra else 5)
+        assert len(replies[2]["tools"]) == (13 if extra else 8)
         found = [r["content"][0]["text"] for r in replies if "content" in r and not r.get("isError")]
         # Nothing tells of a record elsewhere.
         assert len(found) == 24 and not any(foreign["uid"] in x or seeds["shelf"]["uid"] in x for x in found)

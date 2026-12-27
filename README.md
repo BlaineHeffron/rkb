@@ -2,11 +2,12 @@
 
 RKB is a small local research store for people and agents. It keeps works, passages, claims and checks as
 immutable revisions, links each claim to the exact revision it rests on, and shows when that evidence has since
-changed. Everything lives in one SQLite database on your machine. The software makes no network connections.
+changed. Records live in one SQLite database on your machine, and PDFs in files beside it. **A copy of the database alone
+is not a backup:** use [`rkb-archive`](#back-up-and-restore). The software makes no network connections.
 
 ## Set up
 
-You need Linux, Rust, Python 3.11 or newer for the three tools, and SQLite with FTS5 (library and
+You need Linux, Rust, Python 3.11 or newer for the four tools, and SQLite with FTS5 (library and
 development files). Use SQLite 3.45.1 or newer for both Rust and Python; older versions are untested and may check less.
 Testing uses Linux, Rust 1.98 and Python 3.12. There are no other dependencies.
 
@@ -14,11 +15,14 @@ Testing uses Linux, Rust 1.98 and Python 3.12. There are no other dependencies.
 cargo build --release --locked --offline
 python3 -I -B tests/check.py "$PWD/target/release/rkb"
 python3 -I -B tests/split_check.py "$PWD/target/release/rkb"
+python3 -I -B tests/papers_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
+python3 -I -B tests/nfc_table.py --check  # only with Python 3.12, whose Unicode data the table in src/nfc.txt has
 ```
 
 The tests use only synthetic data in temporary directories. To install, copy `target/release/rkb`,
-`tools/rkb-archive`, `tools/rkb-split` and `tools/rkb-mcp` into the same directory on your `PATH`. The MCP server runs
-the `rkb` that sits beside it, and `rkb-split` uses both `rkb` and `rkb-archive` there.
+`tools/rkb-archive`, `tools/rkb-split`, `tools/rkb-mcp` and `tools/rkb-bib` into the same directory on your `PATH`. The
+MCP server runs the `rkb` that sits beside it, `rkb-split` uses both `rkb` and `rkb-archive` there, and `rkb-bib` uses
+`rkb-mcp`.
 
 The store is `~/.local/share/rkb` unless `RKB_HOME` or `--store DIR` names another directory. `rkb init` creates
 that directory, readable only by you. Its parent must exist and the directory itself must not.
@@ -31,9 +35,13 @@ rkb [--store DIR] [--project SLUG [--allow-write]] COMMAND
   search PROJECT PHRASE [KIND|-] [LIMIT] [OFFSET]
   list PROJECT KIND|- [LIMIT] [OFFSET]
   show UID [REVISION] | history UID | links UID [LIMIT] [OFFSET]
+  bib PROJECT UID|DOI|KEY|PHRASE|- [LIMIT] [OFFSET] [PDF_OFFSET] | pdf UID [OFFSET]
+  entries PROJECT UID|DOI|KEY|PHRASE|- [LIMIT] [OFFSET]  (as bib, for an export)
   write REQUEST_ID  (one JSON object on standard input)
+  inbox [OFFSET] | cite REQUEST_ID | attach REQUEST_ID  (only with --allow-write; the last two as write)
 --project limits any command except init, doctor and write to one existing project
---allow-write also permits write there, without a project field; otherwise it only goes with projects
+--allow-write also permits write there, without a project field; otherwise it only goes with projects,
+  inbox, cite and attach
 ```
 
 Every command prints a JSON array. An unknown UID or `PROJECT` argument gives an empty array, but an unknown
@@ -87,6 +95,146 @@ appear in the system's process list, so keep them opaque and free of anything se
 revision of the record you asked about and `revision` is that of the other record. `stale` is 1 when either has a
 newer revision and 0 otherwise. Staleness is reported, never repaired for you.
 
+## PDFs and bibliography
+
+A work is also a bibliographic entry, and PDFs are attached to it. Everything else that refers to the work, such as
+passages and claims, uses the same UID. All of this goes through [the MCP server](#agent-access), started with
+`--project SLUG`, directly or [through the queue](#connect-an-agent-to-the-queue). Reading needs nothing more. Changes
+need the same permissions as `rkb_write`: `--allow-write`, and with the queue also `--write SLUG` at the service.
+
+| Tool | Use |
+| --- | --- |
+| `rkb_bib` | Lists works as CSL-JSON with their PDFs, or finds them by UID, DOI, citation key or phrase |
+| `rkb_export` | Gives them as CSL-JSON or BibTeX |
+| `rkb_pdf` | Gives one PDF as a binary resource, after checking its digest |
+| `rkb_inbox` | With `--allow-write`: shows the PDFs that you left for the project |
+| `rkb_cite` | With `--allow-write`: adds or edits one entry |
+| `rkb_import` | With `--allow-write`: adds up to 50 CSL-JSON items |
+| `rkb_attach` | With `--allow-write`: stores a PDF from the inbox and attaches it to a work |
+
+### From a PDF to a citation
+
+1. **You** put the PDF in the project's inbox, a directory in the store that you make once. This is the only place that
+   PDFs are taken from. Agents can name a file directly in it, but no path or address, and RKB never fetches anything.
+
+   ```sh
+   mkdir -p -m 700 "$STORE/inbox" "$STORE/inbox/demo"
+   cp paper.pdf "$STORE/inbox/demo/"
+   ```
+
+   The directory has the project's name, which must consist of ASCII letters, digits, `.`, `_` and `-` and not begin with
+   `.`. Another project has no inbox, and cannot be renamed. The inbox directories may not be links.
+
+2. **The agent** looks at the inbox, and finds out whether the work is there already:
+
+   ```json
+   rkb_inbox {}
+   [{"name":"paper.pdf","size":48213,"sha256":"<digest>","problem":null,"work_count":0,"works":[]}]
+   rkb_bib {"project": "demo", "find": "10.5555/demo.1"}
+   []
+   ```
+
+3. It adds the work, unless there is one, and attaches the PDF:
+
+   ```json
+   rkb_cite {"request_id": "cite-1", "entry": {"type": "article-journal", "title": "Drift of an invented detector",
+     "author": [{"family": "Zeta", "given": "Ann"}], "issued": {"date-parts": [[2021, 4]]},
+     "container-title": "Journal of Made-up Results", "DOI": "10.5555/demo.1", "citation-key": "zeta2021drift"}}
+   [{"uid":"<work uid>","revision":1}]
+   rkb_attach {"request_id": "pdf-1", "work": {"uid": "<work uid>", "revision": 1}, "name": "paper.pdf",
+     "sha256": "<digest>"}
+   [{"uid":"<attachment uid>","revision":1}]
+   ```
+
+4. Anyone who may read finds the work with `rkb_bib`, and gets the PDF with `rkb_pdf` and the attachment's UID.
+5. **You** remove the file from the inbox when you like. RKB never changes or removes it. The stored copy has the same
+   bytes. A retry, with the same `request_id`, never looks at the inbox again. A new attachment of a PDF that the project
+   already has does not need the file either, but if one of that name is there, it is checked and must be the same.
+
+As for `rkb_write`, repeat the same call with the same `request_id` when an answer is lost.
+
+### Entries
+
+- **Fields.** `title` is required. Authors keep their order. Missing identifiers are simply absent, and `rkb_export`
+  lists them for each work. Fields that RKB does not know are kept. DOIs are stored in lower case without a link before
+  them, dates as numbers, and text in one Unicode form (NFC). `id` is not stored: if it looks like a citation key and there is no
+  `citation-key`, it becomes that. An export has the citation key as `id`, or else `rkb-` and the UID. A key may have ASCII
+  letters, digits and `_:.+/@!?*&;|-`, but not that form. If imported works share a key or have an unusable one, they are
+  exported without it, and the export says so. An `id` in an older record was never checked as a key, so an export leaves it out.
+- **Finding by DOI.** If all of `find` is a DOI, alone, after `doi:` or as a `doi.org` link, only works whose own DOI is the
+  same are found. ASCII case, Unicode form and white space around it do not count. A work that only mentions it, or has it
+  as citation key, is not found: use `rkb_search` for that. Any other text is a UID, a citation key or a phrase, and one
+  that ends with a DOI, such as a publisher's link, also finds the work with that DOI. In records from earlier versions
+  and imports, only what an export would give as DOI counts as one, also for duplicates.
+- **Dates.** A date may lack its day, or its month and day: `[2020, 5]`, `[2020, 5, null]` and `[2020, "", ""]` are fine,
+  and a date without any part is left out. One with a gap before a later part, such as `[2020, null, 5]`, is refused, and
+  so is a range without its beginning or end. An older entry with such a date is listed under `skipped` in an export.
+  Early versions of `rkb_cite` and `rkb_import` closed such a gap before they stored the entry. Repeating such a request
+  now is refused, instead of giving its receipt again. The stored entry, its receipt and a retry of the stored record
+  through `rkb_write` stay as they were. Check its date, and correct it with an edit.
+- **Editing.** Give the whole new entry, with `uid` and `expected` from `entry` in `rkb_bib`. This adds a revision.
+  `CONFLICT` means that someone else was first. Links from the PDF and from other records then count as stale until they
+  are renewed, but the PDF stays attached.
+- **Duplicates.** An entry is refused if another work in the project has the same DOI or citation key, or the same title
+  without a different DOI or year. Case, spaces and punctuation in titles do not count. The answer names the
+  other work and what differs, for example `DUPLICATE DOI: <uid>; conflicting: title`. Nothing is merged for you: edit
+  that work, or use it as it is. If two works really share a title, name the others in `distinct_from`.
+- **Imported works, and works written with `rkb_write`,** may have no entry: `entry` is `null`. They are found and
+  exported with their title, and a DOI or URL if `body` has one under that name. To describe one, call `rkb_cite` with
+  `about`, its UID and revision. The entry is then kept in a note linked to the work, which itself stays as it was.
+  Repeat `about` when you edit such an entry. It cannot be moved to another work.
+- **With `rkb_write`, the queue or the command line** the same rules hold: a work with `csl` in its `body` is an entry, and
+  cannot be a duplicate or stop being one. These ways do not tidy an entry as `rkb_cite` does. They answer `invalid entry`
+  unless `csl` is an object without `id`, its text is in NFC (a DOI may have another form, but is compared in NFC), the
+  fields named for `rkb_cite` have the right types and are not `null`, text fields among them are not blank, dates are
+  whole numbers in `date-parts`, a DOI is in lower case without a link, and `rkb-mcp` can read every number. Empty
+  `author` and `issued`, and `null` in fields that RKB does not know, are accepted and left out of an export. Lists and objects may be nested 400 deep. Such records from earlier versions stay readable, count as
+  duplicates in the same way, and their retries still give the original receipt.
+
+### PDFs
+
+- A PDF has at most 64 MiB, must begin with a version, and must end with the place of its cross-reference table or stream,
+  which must begin there. This finds most files that were cut off, but does not prove that one is whole: RKB does not
+  check the rest of the trailer or stream, or the pages. It does not read or search the text.
+- `rkb_inbox` names at most 1000 works that have a PDF already, and their number as `work_count`.
+- The same bytes are stored once, however many works or projects use them. The same PDF cannot be attached to one work
+  twice. Whether another project has it is not shown.
+- `rkb_bib` lists at most 20 PDFs of each work, with titles cut to 200 characters, and their number as `pdf_count`. Use
+  `pdf_offset` to see the others, and `rkb_show` for a whole title.
+- Links, hard links, special files and names that begin with a dot are refused. So is a file that has changed since
+  `rkb_inbox` showed it.
+- An attachment is a note with a `context` link to its work. To correct its title, or to move it to another work, revise it
+  with `rkb_write`. It cannot be moved to a work that has the same PDF. Without the link it no longer belongs to any work. Its PDF is kept.
+
+### Exchange files with other tools
+
+`rkb-bib` imports a whole CSL-JSON file, as Zotero and others export it, and exports the whole bibliography. What follows
+`--` are the arguments of `rkb-mcp`, here through a queue:
+
+```sh
+rkb-bib import my-library-1 library.json -- --socket "$RUN/queue.sock" --project demo --allow-write
+rkb-bib export bibtex -- --socket "$RUN/queue.sock" --project demo > demo.bib
+```
+
+Both send a bibliography in parts. The largest `offset` is 1,000,000. If an export needs
+another part beyond that, `rkb-bib` stops with exit status 1 and writes nothing to standard output. If an entry changes between two parts of an export,
+`rkb-bib` stops with exit status 1 and writes nothing to standard output: run it again. Other records and PDFs may change
+meanwhile. An agent that puts pages of `rkb_export` together must check that all pages with works have the same `state`. An
+empty page, which may be the last, has none. One item can have about 0.5 MiB: its record is limited to
+1 MiB and holds an abstract twice, once to be searched. With
+`rkb_import` and `rkb_export` themselves, an agent must use fewer items or a smaller `limit` when a request exceeds 8 MiB
+or a result of the queue 2 MiB.
+
+The import prints one line for each item. Refused ones, whatever is wrong with them, do not stop it, but make the exit status 1. Existing
+entries are never changed. To retry, use the same request ID and the same file. BibTeX is only exported, and holds the
+common fields. CSL-JSON keeps everything.
+
+### Stores from earlier versions
+
+**The schema has not changed,** so there is nothing to convert. Entries and attachments are ordinary records, with the
+tables for documents that every store has. An earlier version can still read, back up, restore and split the store, but
+does not offer these tools. [How to upgrade, and to go back](RUNBOOK.md#upgrade-and-go-back).
+
 ## Back up and restore
 
 ```sh
@@ -107,8 +255,9 @@ Putting the result in place uses Linux's `renameat2` with `RENAME_NOREPLACE`. Th
 library that provides it, such as glibc 2.28 or newer, and support in the destination's filesystem, which some network
 filesystems lack. Without it, both commands stop with an error and leave nothing behind.
 
-`doctor` checks the database, its search index, revision sequences and project boundaries. It does not read document
-files; a backup does. If a run is killed, a `tmp*` directory holding a partial copy may remain beside the destination.
+`doctor` checks the database, its search index, revision sequences, project boundaries, and that every listed document is
+there and unchanged. It reads every document, so it can take a while. The inbox is not part of a backup. Files in
+`documents` that no record lists, which an interrupted attachment can leave, are ignored and not backed up. If a run is killed, a `tmp*` directory holding a partial copy may remain beside the destination.
 If `init` is interrupted, remove the new directory before trying again.
 
 ## Split into one store per project
@@ -180,7 +329,8 @@ complete, but treat it as after status 3. Keep the library and the snapshot unti
 }
 ```
 
-It offers `rkb_projects`, `rkb_search`, `rkb_list`, `rkb_show` and `rkb_links`. It has no write tool, unless you
+It offers `rkb_projects`, `rkb_search`, `rkb_list`, `rkb_show` and `rkb_links`, and for a single project also
+[`rkb_bib`, `rkb_export` and `rkb_pdf`](#pdfs-and-bibliography). It has no write tool, unless you
 [allow writes](#let-an-agent-write), and accepts no paths or other commands. `rkb_show` returns the current revision
 only.
 
@@ -211,8 +361,9 @@ startup, and an unlimited one reports that the query failed.
 ### Let an agent write
 
 To let an agent add and revise records in one existing project, use exactly
-`"args": ["--project", "SLUG", "--allow-write"]`. This adds one tool, `rkb_write`, to the five above. It cannot delete,
-create projects, attach files or reach another project. The server exits at startup if the store cannot be written or
+`"args": ["--project", "SLUG", "--allow-write"]`. This adds `rkb_write`, `rkb_inbox`, `rkb_cite`,
+`rkb_import` and `rkb_attach`. They cannot delete, create projects, take files from outside the project's inbox or reach
+another project. The server exits at startup if the store cannot be written or
 the `rkb` beside it does not confirm that it supports this. Passing that check does not promise that a later write will
 succeed: the disk may fill, or another writer may hold the store. A launcher should require this exact value instead:
 
@@ -287,6 +438,9 @@ client:  the record, as for --allow-write, and nothing after it
 service: STATUS  DETAIL, then closes the connection
 ```
 
+`cite` or `attach` in place of `write` adds the rules for [an entry or a PDF](#pdfs-and-bibliography). The record is the
+one that `rkb-mcp` makes from its arguments.
+
 A read has its own header, and its result has a line of its own. `ACCESS` is `read`, or `write` to be refused unless
 the project may be written:
 
@@ -297,9 +451,11 @@ client:  the query, of at most 4096 bytes, and nothing after it
 service: rows  SIZE, then exactly SIZE bytes: what `rkb` would print. Then closes the connection
 ```
 
-A query is one of these, with every argument given and a NUL byte between them: `projects`,
-`search PROJECT PHRASE KIND|- LIMIT OFFSET`, `list PROJECT KIND|- LIMIT OFFSET`, `show UID` or `links UID LIMIT OFFSET`.
-It sees only the project in the header. With `ACCESS` `write`, `projects` also proves that a write could start. In place
+A query is one of these, with every argument given, except perhaps `PDF_OFFSET`, and a NUL byte between them: `projects`,
+`search PROJECT PHRASE KIND|- LIMIT OFFSET`, `list PROJECT KIND|- LIMIT OFFSET`, `show UID`, `links UID LIMIT OFFSET`,
+`bib PROJECT FIND|- LIMIT OFFSET [PDF_OFFSET]`, `entries PROJECT FIND|- LIMIT OFFSET`, which has the `state` of the
+bibliography in place of PDFs, `pdf UID OFFSET` for up to 512 KiB of a document as hex, or, with `ACCESS` `write`,
+`inbox OFFSET`. It sees only the project in the header. With `ACCESS` `write`, `projects` also proves that a write could start. In place
 of `rows`, the service may answer `refused` or `not_run`, on one line as below.
 
 | Status | Meaning |
@@ -340,6 +496,7 @@ cargo test --lib --locked --offline
 python3 -I -B tests/queue_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
 python3 -I -B tests/adapter_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
 python3 -I -B tests/rollout_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
+python3 -I -B tests/papers_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
 ```
 
 ### Connect an agent to the queue
@@ -387,9 +544,11 @@ then wait without limit.
   network or synced folder.
 - One write is at most 1 MiB. A write that waits more than five seconds for another writer fails and can be retried
   with the same request ID.
-- The schema has room for imported records and documents, which cannot be revised, but this version has no command to
-  add them. It also has no merge or sharing between stores.
+- A PDF is untrusted too. `rkb_pdf` returns its bytes, and whatever opens them must be ready for a hostile file.
+- The schema has room for imported records, which cannot be revised, but this version has no command to add them. It also
+  has no merge or sharing between stores.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The tables in `src/nfc.txt` and `ZEROS` in `src/papers.rs` come from the Unicode Character Database, copyright
+Unicode, Inc., under the [Unicode License](LICENSE-UNICODE).
