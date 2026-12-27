@@ -210,7 +210,7 @@ with tempfile.TemporaryDirectory() as name:
     assert author.call("inbox") == []
     (inbox / "alpha.pdf").write_bytes(ALPHA)
     (waiting,) = author.call("inbox")
-    assert waiting == dict(name="alpha.pdf", size=len(ALPHA), sha256=sha(ALPHA), problem=None, works=[])
+    assert waiting == dict(name="alpha.pdf", size=len(ALPHA), sha256=sha(ALPHA), problem=None, work_count=0, works=[])
     work = twice("cite", request_id="cite-1", entry=ENTRY)
     note = twice("attach", request_id="pdf-1", work=work, name="alpha.pdf", sha256=sha(ALPHA))
     row = reader.one("10.5555/DEMO.1")
@@ -750,6 +750,151 @@ with tempfile.TemporaryDirectory() as name:
         assert way.call("cite", request_id="bad", entry=dict(title="Caf\u00e9 of old")).startswith(f"DUPLICATE title: {kept[0]}")
     service.stop()
     print("PASS damaged links between projects, and one set of rules for entries on every path")
+
+    # A whole DOI finds only works whose own DOI it is, although a phrase cannot tell some of them apart.
+    exact = new("exact")
+    service = Queue(exact)
+    ways = [scoped("demo", home=exact), scoped("demo", socket=True)]
+
+    def added(request, title, **more):
+        (first,), (again,) = (way.call("cite", request_id=request, entry=dict(title=title, **more)) for way in ways)
+        assert first == again
+        return first["uid"]
+
+    def finds(find, *uids):
+        """Every way to look finds these in order, on one page or on pages of one work."""
+        for way in ways:
+            assert [x["uid"] for x in way.bib(find)] == list(uids), find
+            pages = [way.bib(find, limit=1, offset=i) for i in range(len(uids) + 1)]
+            assert [[x["uid"] for x in page] for page in pages] == [*([uid] for uid in uids), []], find
+            keys = [x["key"] or "rkb-" + x["uid"] for x in way.bib(find)]
+            for form in ("csl-json", "bibtex"):
+                def names(**page):
+                    text, report = exported(way, form, find=find, **page)
+                    found = [x["id"] for x in json.loads(text)] if form == "csl-json" else re.findall(r"^@\w+\{(.*),$", text, re.M)
+                    assert report["entries"] == len(found) and not report["skipped"], find
+                    return found, report["next_offset"]
+
+                assert names() == (keys, None), find
+                assert [names(limit=1, offset=i) for i in range(len(uids) + 1)] == [*(([k], i) for i, k in enumerate(keys, 1)), ([], None)], find
+
+    dot, dash, longer, below, short = (added(f"near-{i}", f"Near {i}", DOI="10.5555/" + x)
+                                       for i, x in enumerate(("demo.1", "demo-1", "demo.10", "demo.1.a", "demo")))
+    named = added("named", "Named like one", **{"citation-key": "10.5555/key"})
+    owner = added("owner", "Owner of it", DOI="10.5555/KEY")
+    telling = added("telling", "Telling", abstract="It cites 10.5555/demo.1 and 10.5555/absent, and costs 10. percent more.")
+    for x, uids in (("demo.1", [dot]), ("DEMO.1", [dot]), ("demo-1", [dash]), ("demo.10", [longer]), ("demo.1.a", [below]), ("demo", [short]),
+                    ("key", [owner]), ("absent", []), ("demo_1", []), ("demo/1", []), ("demo.", []), ("dem", []), ("demo.1.", [])):
+        finds("10.5555/" + x, *uids)
+        finds("https://doi.org/10.5555/" + x, *uids)
+    for before in ("doi:", "DOI: ", "http://doi.org/", "HTTPS://DX.DOI.ORG/", "http://dx.doi.org/", " \t", "\u2003doi:\n"):
+        finds(before + "10.5555/demo.1\u00a0\n", dot)
+    # Other texts are phrases as before, also with part of a DOI, and a link of a publisher still leads to its work.
+    finds("10.5555", named, dot, dash, longer, below, short, owner, telling)
+    finds("costs 10. percent", telling)
+    finds("cites 10.5555", telling)
+    finds("https://journal.invalid/doi/10.5555/demo.1", dot)
+    finds("Named like one", named)
+    finds(dot, dot)
+    for way in ways:
+        assert {x["uid"] for x in way.call("search", project="demo", phrase="10.5555/demo.1")} == {dot, dash, below, telling}
+
+    # A DOI of an older entry or a plain work counts as what an export gives, for finding it and for duplicates.
+    spellings = ("{}\t", "\n {}", "{}\u2003", "\u00a0{}\x1f\r\n", "DOI:\t{} ", "\x1chttps://doi.org/{}\u3000", "HTTP://DX.doi.org/{}\u0085")
+    older, records, name = [], {}, "10.5555.{}/Caf{}.{}"
+    for i, spelling in enumerate(spellings):
+        old, bare = (spelling.format(name.format(kind, "E\u0301", i)) for kind in (1, 2))
+        older += [(old, name.format(1, "\u00c9", i), f"Kept {i}", *legacy(exact, dict(type="book", title=f"Kept {i}", DOI=old)))]
+        records[f"bare-{i}"] = dict(kind="work", title=f"Bare {i}", text="x", body={"DOI": bare})
+        older += [(bare, name.format(2, "\u00c9", i), f"Bare {i}", ways[i % 2].call("write", request_id=f"bare-{i}", record=records[f"bare-{i}"])[0]["uid"])]
+    # Twice one DOI, and texts that an export gives no DOI for.
+    twins = legacy(exact, dict(type="book", title="Twin A", DOI="10.5555.3/twin\t"), dict(type="book", title="Twin B", DOI="doi:10.5555.3/TWIN"))
+    vague = [ways[0].call("write", request_id=f"vague-{i}", record=dict(kind="work", title=f"Vague {i}", text="x", body={"DOI": x}))[0]["uid"]
+             for i, x in enumerate(("see 10.5555.4/x", "10.5555.4/x y", "10.5/x"))]
+    before = content(exact)
+    finds("10.5555.3/twin", *twins)
+    finds("10.5555.4/x")
+    for uid in vague:
+        assert "DOI" not in json.loads(exported(ways[1], "csl-json", find=uid)[0])[0]
+    for stored, doi, title, uid in older:
+        small = "".join(c.lower() if c.isascii() else c for c in doi)
+        for find in (stored, doi, small, "doi:" + doi, "https://doi.org/" + doi.replace("\u00c9", "E\u0301")):
+            finds(find, uid)
+        assert json.loads(exported(ways[0], "csl-json", find=doi)[0])[0]["DOI"] == small
+        assert "doi = {" + small + "}" in exported(ways[1], "bibtex", find=doi)[0]
+        for new_title in (title, "Another title"):
+            record = dict(kind="work", title=new_title, text="x", body={"csl": dict(type="book", title=new_title, DOI=small)})
+            assert cli("write", "bad", data=json.dumps(dict(record, project="demo")).encode(), ok=False, home=exact) == f"rkb: DUPLICATE DOI: {uid}\n"
+            for way in ways:
+                assert way.call("write", request_id="bad", record=record) == f"DUPLICATE DOI: {uid}"
+                for spelling in (stored, doi):
+                    assert way.call("cite", request_id="bad", entry=dict(title=new_title, DOI=spelling)).startswith(f"DUPLICATE DOI: {uid}")
+    for request, record in records.items():
+        assert [way.call("write", request_id=request, record=record)[0]["revision"] for way in ways] == [1, 1]
+    assert content(exact) == before
+    # The same title with really another DOI is another work, as before.
+    added("other-doi", "Kept 0", DOI="10.5555.1/other")
+
+    # No part of a date ever takes the place of another.
+    gap = "issued has a date with a missing part"
+    gaps = ([[2020, None, 5]], [[2020, "", 5]], [[None, 5, 3]], [["", 5]], [[None, None, 3]], [[2019], [2021, "", 5]], [[2019, None, 1], [2021]],
+            [[2019], [None, 5]], [[2019], []], [[None], [2019]], [[], [2019, 5]])
+    for way in ways:
+        before = content(exact)
+        for dates in gaps:
+            assert way.call("cite", request_id="bad", entry=dict(title="Gap", issued={"date-parts": dates})) == "Invalid entry: " + gap, dates
+        assert content(exact) == before
+    for i, (dates, kept) in enumerate((([[2020]], [[2020]]), ([[2020, 5]], [[2020, 5]]), ([["2020", "5", None]], [[2020, 5]]), ([[2020, "", ""]], [[2020]]),
+                                       ([[2020, None, None]], [[2020]]), ([[2019, 12, ""], [2020, None]], [[2019, 12], [2020]]), ([], None), ([[]], None),
+                                       ([[None, "", None]], None), ([[""], []], None), (None, None))):
+        uid = added(f"part-{i}", f"Partial {i}", issued={"date-parts": dates})
+        assert ways[1].one(uid)["csl"].get("issued") == (kept and {"date-parts": kept}), dates
+    # In a batch, each bad one is refused alone, and a retry gives the same.
+    items = [dict(title="Batch first", issued={"date-parts": [[2020, 5, None]]}), *(dict(title="Gap", issued={"date-parts": x}) for x in gaps),
+             dict(title="Gap", issued=[2020]), dict(title="Gap", issued={"date-parts": [2020]}), None, dict(title="Batch last", issued={"date-parts": [[2021]]})]
+    results = [way.call("import", request_id="dates", items=items) for way in (*ways, *ways)]
+    assert all(x == results[0] for x in results) and [x.get("error") for x in results[0]] == [
+        None, *["Invalid entry: " + gap] * len(gaps), "Invalid entry: issued must be an object", "Invalid entry: issued needs date-parts such as [[2020, 5, 17]]",
+        "Invalid entry: not a CSL-JSON item", None]
+    # An older entry with such a date is named, not exported with a wrong one. Its own request still gives its receipt.
+    broken = legacy(exact, *(dict(type="book", title=f"Broken {i}", issued={"date-parts": x}) for i, x in enumerate(gaps)))
+    record = dict(kind="work", title="Broken receipt", text="x", body={"csl": dict(type="book", title="Broken receipt", issued={"date-parts": gaps[0]})})
+    db = sqlite3.connect(exact / "store.db", isolation_level=None)
+    db.execute("begin")
+    number = db.execute("insert into record(project,kind,origin) values('demo','work','local')").lastrowid
+    db.execute("insert into revision(id,n,title,text,body) values(?,1,?,'x',?)", (number, record["title"], json.dumps(record["body"])))
+    db.execute("insert into receipt values(?,?,?,1)", (b"4:demobroken", json.dumps(record, ensure_ascii=False, sort_keys=True), number))
+    (receipt,) = db.execute("select uid from record where id=?", (number,)).fetchone()
+    db.execute("commit")
+    db.close()
+    before = content(exact)
+    for way in ways:
+        for form, empty in (("csl-json", "[]\n"), ("bibtex", "")):
+            text, report = exported(way, form, find="Broken", limit=50)
+            assert (text, report["entries"], report["skipped"]) == (empty, 0, {uid: gap for uid in (*broken, receipt)})
+        assert way.call("write", request_id="broken", record=record) == [dict(uid=receipt, revision=1)]
+        assert way.one(broken[0])["csl"]["issued"] == {"date-parts": gaps[0]}
+    assert content(exact) == before
+
+    # Ten files that very many works have still fit in one answer, which says how many there are.
+    common = paper("common")
+    db = sqlite3.connect(exact / "store.db", isolation_level=None)
+    db.execute("begin")
+    db.execute("insert into document values(?,?)", (sha(common), len(common)))
+    for i in range(7000):
+        number = db.execute("insert into record(project,kind,origin,external) values('demo','work','zotero',?)", (f"common-{i}",)).lastrowid
+        db.execute("insert into revision(id,n,title,text,body) values(?,1,?,'x','{}')", (number, f"Common {i}"))
+        db.execute("insert into attachment values(?,?)", (number, sha(common)))
+    holders = sorted(x for x, in db.execute("select uid from record join attachment using(id)"))
+    db.execute("commit")
+    db.close()
+    for i in range(10):
+        (exact / "inbox" / "demo" / f"{i}.pdf").write_bytes(common)
+    for way in ways:
+        found = way.call("inbox")
+        assert [(x["name"], x["work_count"], x["works"]) for x in found] == [(f"{i}.pdf", 7000, holders[:1000]) for i in range(10)]
+    service.stop()
+    print("PASS exact DOIs, whole dates and bounded inbox answers, directly and through the queue")
 
     # An id in an older record was never checked as a key. An export does not make it one.
     ids = new("ids")

@@ -129,7 +129,7 @@ need the same permissions as `rkb_write`: `--allow-write`, and with the queue al
 
    ```json
    rkb_inbox {}
-   [{"name":"paper.pdf","size":48213,"sha256":"<digest>","problem":null,"works":[]}]
+   [{"name":"paper.pdf","size":48213,"sha256":"<digest>","problem":null,"work_count":0,"works":[]}]
    rkb_bib {"project": "demo", "find": "10.5555/demo.1"}
    []
    ```
@@ -161,6 +161,17 @@ As for `rkb_write`, repeat the same call with the same `request_id` when an answ
   `citation-key`, it becomes that. An export has the citation key as `id`, or else `rkb-` and the UID. A key may have ASCII
   letters, digits and `_:.+/@!?*&;|-`, but not that form. If imported works share a key or have an unusable one, they are
   exported without it, and the export says so. An `id` in an older record was never checked as a key, so an export leaves it out.
+- **Finding by DOI.** If all of `find` is a DOI, alone, after `doi:` or as a `doi.org` link, only works whose own DOI is the
+  same are found. ASCII case, Unicode form and white space around it do not count. A work that only mentions it, or has it
+  as citation key, is not found: use `rkb_search` for that. Any other text is a UID, a citation key or a phrase, and one
+  that ends with a DOI, such as a publisher's link, also finds the work with that DOI. In records from earlier versions
+  and imports, only what an export would give as DOI counts as one, also for duplicates.
+- **Dates.** A date may lack its day, or its month and day: `[2020, 5]`, `[2020, 5, null]` and `[2020, "", ""]` are fine,
+  and a date without any part is left out. One with a gap before a later part, such as `[2020, null, 5]`, is refused, and
+  so is a range without its beginning or end. An older entry with such a date is listed under `skipped` in an export.
+  Early versions of `rkb_cite` and `rkb_import` closed such a gap before they stored the entry. Repeating such a request
+  now is refused, instead of giving its receipt again. The stored entry, its receipt and a retry of the stored record
+  through `rkb_write` stay as they were. Check its date, and correct it with an edit.
 - **Editing.** Give the whole new entry, with `uid` and `expected` from `entry` in `rkb_bib`. This adds a revision.
   `CONFLICT` means that someone else was first. Links from the PDF and from other records then count as stale until they
   are renewed, but the PDF stays attached.
@@ -183,7 +194,9 @@ As for `rkb_write`, repeat the same call with the same `request_id` when an answ
 ### PDFs
 
 - A PDF has at most 64 MiB, must begin with a version, and must end with the place of its cross-reference table or stream,
-  which must be there and have the right form. RKB does not check its pages, read its text or search it.
+  which must begin there. This finds most files that were cut off, but does not prove that one is whole: RKB does not
+  check the rest of the trailer or stream, or the pages. It does not read or search the text.
+- `rkb_inbox` names at most 1000 works that have a PDF already, and their number as `work_count`.
 - The same bytes are stored once, however many works or projects use them. The same PDF cannot be attached to one work
   twice. Whether another project has it is not shown.
 - `rkb_bib` lists at most 20 PDFs of each work, with titles cut to 200 characters, and their number as `pdf_count`. Use
@@ -203,7 +216,8 @@ rkb-bib import my-library-1 library.json -- --socket "$RUN/queue.sock" --project
 rkb-bib export bibtex -- --socket "$RUN/queue.sock" --project demo > demo.bib
 ```
 
-A bibliography of any length works, because both send it in parts. If an entry changes between two parts of an export,
+Both send a bibliography in parts. The largest `offset` is 1,000,000. If an export needs
+another part beyond that, `rkb-bib` stops with exit status 1 and writes nothing to standard output. If an entry changes between two parts of an export,
 `rkb-bib` stops with exit status 1 and writes nothing to standard output: run it again. Other records and PDFs may change
 meanwhile. An agent that puts pages of `rkb_export` together must check that all pages with works have the same `state`. An
 empty page, which may be the last, has none. One item can have about 0.5 MiB: its record is limited to

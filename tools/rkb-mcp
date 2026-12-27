@@ -34,7 +34,8 @@ FIELDS = {
     "offset": {"type": "integer", "minimum": 0, "maximum": 1000000, "default": 0},
     "uid": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
     "find": {"type": "string", "minLength": 1, "maxLength": 500, "default": "-",
-             "description": "A work's uid, a DOI, a citation key or a phrase. Omit for all."},
+             "description": "A work's uid, a DOI, a citation key or a phrase. A whole DOI finds only works with "
+                            "that DOI. Omit for all."},
     "format": {"type": "string", "enum": ["csl-json", "bibtex"]},
     "pdf_offset": {"type": "integer", "minimum": 0, "maximum": 1000000, "default": 0,
                    "description": "To see further PDFs of a work that has more than are listed."},
@@ -59,7 +60,7 @@ PAPERS = {
 }
 # Only with --allow-write too.
 INBOX = ("List PDFs that the operator put in this project's inbox, ten at a time. works are those that have the PDF "
-         "already.", ["offset"])
+         "already, at most 1000 of work_count.", ["offset"])
 REVISION = {"type": "integer", "minimum": 1, "maximum": 2**31 - 1}
 PIN = {
     "type": "object", "additionalProperties": False, "required": ["rel", "uid", "revision"],
@@ -310,7 +311,7 @@ ROWS = {  # the fields of each result of rkb-queue, and their types
                   own_revision=int, stale=int),
     "bib": dict(uid=str, revision=int, origin=str, key=(str, type(None)), entry=(dict, type(None)), csl=dict, pdfs=list, pdf_count=int),
     "entries": dict(uid=str, revision=int, origin=str, key=(str, type(None)), entry=(dict, type(None)), csl=dict, state=str),
-    "inbox": dict(name=str, size=(int, type(None)), sha256=(str, type(None)), problem=(str, type(None)), works=list),
+    "inbox": dict(name=str, size=(int, type(None)), sha256=(str, type(None)), problem=(str, type(None)), works=list, work_count=int),
     "pdf": dict(sha256=str, size=int, offset=int, data=str),
 }
 
@@ -435,9 +436,15 @@ def dated(issued):
         first = [[x for x in found.groups() if x]]
     if type(first) is not list or not all(type(x) is list for x in first):
         raise Problem("issued needs date-parts such as [[2020, 5, 17]]")
-    dates = [[x for x in one if x not in ("", None)] for one in first]
+    dates = first  # `composed` has made these lists for this entry alone
+    for one in dates:
+        while one and one[-1] in ("", None):
+            one.pop()
     if not any(dates):
         return None
+    # Only the end of a date may be left open. Closing any other gap would make a day of one month another month.
+    if not all(dates) or any(x in ("", None) for one in dates for x in one):
+        raise Problem("issued has a date with a missing part")
     try:
         dates = [[int(x) if type(x) in (int, str) else int("") for x in one] for one in dates]
     except ValueError:

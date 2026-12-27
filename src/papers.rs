@@ -25,6 +25,8 @@ const FILES: usize = 10;
 /// The most PDFs, and characters of each title, that one work has in one answer, so that any work fits in one.
 const PDFS: usize = 20;
 const TITLE: usize = 200;
+/// The most works named for one inbox file, so that ten files fit in one result of the queue.
+const WORKS: usize = 1000;
 const DAMAGED: &str = "stored PDF is missing or damaged";
 const ABSENT: &str = "PDF is not in the inbox";
 
@@ -117,7 +119,7 @@ fn number(data: &[u8]) -> Option<(usize, &[u8])> {
     let end = data.iter().position(|b| !b.is_ascii_digit()).unwrap_or(data.len());
     Some((std::str::from_utf8(&data[..end]).ok()?.parse().ok()?, &data[end..]))
 }
-/// Takes a cross-reference table: sections that each hold as many entries as they say, then a trailer.
+/// Takes a cross-reference table: sections that each hold as many entries as they say, then the start of a trailer.
 fn table(mut rest: &[u8]) -> Option<()> {
     let next = |data| number(<[u8]>::trim_ascii_start(data));
     loop {
@@ -136,7 +138,7 @@ fn table(mut rest: &[u8]) -> Option<()> {
         }
     }
 }
-/// Takes an object that is a cross-reference stream, by the type in its dictionary.
+/// Takes the start of an object that is a cross-reference stream, by the type in its dictionary. What follows is not read.
 fn stream(part: &[u8]) -> Option<()> {
     let (_, rest) = number(part)?;
     let (_, rest) = number(rest.trim_ascii_start())?;
@@ -149,7 +151,7 @@ fn stream(part: &[u8]) -> Option<()> {
     };
     (dictionary.starts_with(b"<<") && dictionary.ends_with(b">>")).then(|| types.find_map(named))?
 }
-/// Whether the file ends with the place of a cross-reference table or stream, and has one there. `header` is where the
+/// Whether the file ends with the place of a cross-reference table or stream, and one begins there. `header` is where the
 /// PDF begins: some files have other bytes first, which their own offsets may or may not count.
 fn has_table(data: &[u8], header: usize) -> Option<bool> {
     let from = data.len().saturating_sub(2048).max(header);
@@ -236,10 +238,11 @@ pub fn inbox(db: &Db, dir: &Path, slug: &str, offset: usize) -> Result<Vec<Strin
             Err(e) => ("NULL".into(), "NULL".into(), q(&e.text)),
         };
         rows.push(db.one(&format!(
-            "SELECT json_object('name',{},'size',{size},'sha256',{digest},'problem',{why},'works',json((
-               SELECT json_group_array(uid) FROM (SELECT w.uid FROM record w WHERE w.project={} AND w.kind='work' AND EXISTS
-                 (SELECT 1 FROM attachment a WHERE a.digest={digest} AND a.id IN ({})) ORDER BY w.uid))))",
-            q(name), q(slug), carriers("w.id")
+            "WITH holding AS MATERIALIZED (SELECT w.uid FROM record w WHERE w.project={} AND w.kind='work' AND EXISTS
+               (SELECT 1 FROM attachment a WHERE a.digest={digest} AND a.id IN ({})))
+             SELECT json_object('name',{},'size',{size},'sha256',{digest},'problem',{why},'work_count',(SELECT count(*) FROM holding),
+               'works',json((SELECT json_group_array(uid) FROM (SELECT uid FROM holding ORDER BY uid LIMIT {WORKS}))))",
+            q(slug), carriers("w.id"), q(name)
         ))?);
     }
     Ok(rows)
@@ -392,14 +395,29 @@ pub fn attached(db: &Db, uid: &str) -> Result<bool> {
     Ok(db.one(&found)? == "1")
 }
 
-/// A DOI without what precedes it in a link, or NULL. Its letters stay as they are, because `same_doi` must compose them
-/// before it makes them small.
-fn doi(x: &str) -> String {
-    format!("CASE WHEN instr({x},'10.')>0 THEN trim(substr({x},instr({x},'10.'))) END")
+/// White space as Python sees it.
+fn space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
-/// The one form in which DOIs are compared. A small letter may compose where its capital does not, and the other way round.
-fn same_doi(text: &str) -> String {
-    nfc(&nfc(text).to_ascii_lowercase()).into_owned()
+/// Whether this is a whole DOI, without a link or anything else around it.
+fn is_doi(x: &str) -> bool {
+    let digits = |x: &str| x.bytes().all(|b| b.is_ascii_digit());
+    let Some((lead, rest)) = x.strip_prefix("10.").and_then(|x| x.split_once('/')) else {
+        return false;
+    };
+    let mut parts = lead.split('.');
+    parts.next().is_some_and(|x| (4..=9).contains(&x.len()) && digits(x))
+        && parts.all(|x| !x.is_empty() && digits(x)) && !rest.is_empty() && !x.contains(space)
+}
+/// The one form in which DOIs are compared, of a text that is one in any spelling that `rkb-mcp` accepts and exports.
+/// A small letter may compose where its capital does not, and the other way round.
+fn doi(text: &str) -> Option<String> {
+    let text = nfc(text).to_ascii_lowercase();
+    let text = text.trim_matches(space);
+    let link = ["https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/"];
+    let bare = text.strip_prefix("doi:").map(|x| x.trim_start_matches(space));
+    let bare = bare.or_else(|| link.iter().find_map(|x| text.strip_prefix(x))).unwrap_or(text);
+    is_doi(bare).then(|| nfc(bare).into_owned())
 }
 /// The notes that describe the work with this row ID.
 fn describing(work: &str) -> String {
@@ -418,8 +436,9 @@ fn entries(project: &str) -> String {
       WHERE w.kind='work' AND w.project={}", describing("w.id"), q(project))
 }
 
-/// The works of a project as a bibliography. `find` is a UID, a DOI, a citation key or a phrase. Each work has its PDFs
-/// from the given one onward, or, without that, the state of the bibliography.
+/// The works of a project as a bibliography. `find` is a UID, a DOI, a citation key or a phrase. If all of it is a DOI,
+/// only works with that DOI are found. Each work has its PDFs from the given one onward, or, without that, the state of
+/// the bibliography.
 pub fn bibliography(
     db: &Db,
     project: &str,
@@ -434,18 +453,25 @@ pub fn bibliography(
         None => "1".into(),
         Some(f) if f.trim().is_empty() => return Err("empty phrase".into()),
         Some(f) => {
-            let phrase = q(&format!("\"{}\"", f.replace('"', "\"\"")));
-            let found = format!("(SELECT rowid FROM search WHERE search MATCH {phrase})");
-            let f = q(f.trim());
+            let whole = doi(f);
+            // Another text, such as a publisher's link, may end with one.
+            let wanted = whole.clone().or_else(|| doi(&f[f.find("10.")?..]));
             let mut same = Vec::new();
-            if let Some(wanted) = db.query(&format!("SELECT doi FROM (SELECT {} doi) WHERE doi IS NOT NULL", doi(&f)))?.first() {
-                let wanted = same_doi(wanted);
-                let all = format!("SELECT id||' '||doi FROM (SELECT id,{} doi FROM {works} WHERE {only}) WHERE doi IS NOT NULL", doi("(csl->>'DOI')"));
+            if wanted.is_some() {
+                let all = format!("SELECT id||' '||(csl->>'DOI') FROM {works} WHERE {only} AND csl->>'DOI' IS NOT NULL");
                 let all = db.query_within(&all, usize::MAX)?;
-                let found = all.iter().filter_map(|row| row.split_once(' ')).filter(|(_, doi)| same_doi(doi) == wanted);
+                let found = all.iter().filter_map(|row| row.split_once(' ')).filter(|(_, text)| doi(text) == wanted);
                 same.extend(found.map(|(id, _)| id.to_owned()));
             }
-            format!("(uid={f} OR csl->>'citation-key'={f} OR id IN ({}) OR id IN {found} OR sid IN {found})", same.join(","))
+            let same = format!("id IN ({})", same.join(","));
+            if whole.is_some() {
+                same
+            } else {
+                let phrase = q(&format!("\"{}\"", f.replace('"', "\"\"")));
+                let found = format!("(SELECT rowid FROM search WHERE search MATCH {phrase})");
+                let f = q(f.trim());
+                format!("(uid={f} OR csl->>'citation-key'={f} OR {same} OR id IN {found} OR sid IN {found})")
+            }
         }
     };
     // Imports and earlier versions may have used one key twice, or an unusable one. No work is exported under those.
@@ -483,13 +509,13 @@ impl Entry {
         let line = |x: &str| format!("replace(coalesce({x},''),char(10),' ')");
         let rows = db.query(&format!(
             "SELECT uid||char(10)||{}||char(10)||{}||char(10)||{}||char(10)||{}||char(10)||{} FROM ({})",
-            line(&doi("(csl->>'DOI')")), line("csl->>'citation-key'"), line(r#"csl->>'$.issued."date-parts"[0][0]'"#),
+            line("csl->>'DOI'"), line("csl->>'citation-key'"), line(r#"csl->>'$.issued."date-parts"[0][0]'"#),
             line("apart"), line("csl->>'title'"), entries(project)
         ))?;
         Ok(rows.iter().map(|row| {
             let mut parts = row.split('\n').map(String::from);
             let mut next = || parts.next().unwrap_or_default();
-            let (uid, doi, key, year, apart) = (next(), same_doi(&next()), next().to_lowercase(), next(), next());
+            let (uid, doi, key, year, apart) = (next(), doi(&next()).unwrap_or_default(), next().to_lowercase(), next(), next());
             let title = nfc(&next()).chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
             Entry { uid, doi, key, year, apart, title }
         }).collect())
@@ -612,19 +638,7 @@ fn normal(db: &Db) -> Result<bool> {
     if !readable(&db.one("SELECT j->'$.body.csl' FROM input")?) {
         return Ok(false);
     }
-    // As Python sees them.
-    let space = |c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c);
     let blank = |text: &str| text.chars().all(space);
-    let digits = |x: &str| x.bytes().all(|b| b.is_ascii_digit());
-    let doi = |x: &str| {
-        let Some((lead, rest)) = x.strip_prefix("10.").and_then(|x| x.split_once('/')) else {
-            return false;
-        };
-        let mut parts = lead.split('.');
-        parts.next().is_some_and(|x| (4..=9).contains(&x.len()) && digits(x))
-            && parts.all(|x| !x.is_empty() && digits(x))
-            && !rest.is_empty() && !x.contains(space) && !x.bytes().any(|b| b.is_ascii_uppercase())
-    };
     let link = |x: &str| {
         let (scheme, rest) = x.split_once("://").unwrap_or_default();
         ["http", "https"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) && !rest.is_empty() && !x.contains(space)
@@ -633,7 +647,7 @@ fn normal(db: &Db) -> Result<bool> {
         ('type','title','container-title','publisher','abstract','DOI','URL','citation-key')")?;
     let fine = fields.iter().filter_map(|row| row.split_once('\n')).all(|(key, x)| match key {
         "type" => x.starts_with(|c: char| c.is_ascii_lowercase()) && x.chars().all(|c| c.is_ascii_lowercase() || "_-".contains(c)),
-        "DOI" => doi(x),
+        "DOI" => is_doi(x) && !x.bytes().any(|b| b.is_ascii_uppercase()),
         "URL" => link(x),
         _ => !blank(x),
     });
