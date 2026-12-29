@@ -166,7 +166,7 @@ rkb-queue --store "$STORE" --socket-dir "$RUN" --peer-uid "$(id -u)" --write dem
 It replaces the inbox in the store for that project. `rkb_inbox` then gives `{"folder": "/path/to/downloads"}` as a
 second text, so an agent with file tools of its own can copy a PDF there and attach it, without you. The folder must
 exist, outside the store, be a real directory at its canonical path, belong to you, and be writable by nobody else. This is
-checked at the start and again at each use, but the directories above it are not. The rules for files stay the same:
+checked at the start and again at each use, but not who may change the directories above it. The rules for files stay the same:
 no links, only names directly in the folder, and RKB never changes or removes them. Any agent that may write to the
 project can attach any PDF in the folder, so keep others out of it.
 
@@ -426,8 +426,8 @@ real records. `rkb` never uses it, and `rkb-mcp` does only [when told to](#conne
 rkb-queue --store /path/to/store --socket-dir /path/to/new-dir --peer-uid "$(id -u)" --write SLUG --read OTHER
 ```
 
-`--inbox SLUG=DIR` names an [inbox outside the store](#an-inbox-that-agents-can-fill). To run the queue as a service that
-comes back after a reboot, see the [runbook](RUNBOOK.md#run-it-as-a-service).
+`--inbox SLUG=DIR` names an [inbox outside the store](#an-inbox-that-agents-can-fill). To run the queue as a service, and for
+what it does after a crash, see the [runbook](RUNBOOK.md#run-it-as-a-service).
 
 `--write` allows reads and writes in one existing project, and `--read` only reads. Repeat them for up to eight different
 projects in all. All others are refused. `--peer-uid` names the only user that may

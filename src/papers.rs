@@ -193,9 +193,9 @@ pub struct Folders<'a> {
     pub store: &'a Path,
     pub inbox: Option<&'a Path>,
 }
-/// Whether this is a real directory of this user that nobody else may write to.
+/// Whether this is a real directory of this user that nobody else may write to, at a path without links.
 pub fn is_own_folder(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && m.uid() == crate::service::me() && m.mode() & 0o022 == 0)
+    path.canonicalize().is_ok_and(|real| real == path) && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && m.uid() == crate::service::me() && m.mode() & 0o022 == 0)
 }
 /// Reads a PDF from the inbox for one project, or gives nothing if it is not there. The name can only be that of a file
 /// directly in it.

@@ -137,7 +137,8 @@ install -m 600 tools/rkb@.service ~/.config/systemd/user/
 ```
 
 Then write `~/.config/rkb/alpha.json` with mode `0600` for each store. `inbox` is
-[optional](README.md#an-inbox-that-agents-can-fill), and nothing else is:
+[optional](README.md#an-inbox-that-agents-can-fill), and so is
+[`after_reboot`](#reopen-without-the-operator-after-a-reboot), and nothing else:
 
 ```json
 {
@@ -166,27 +167,45 @@ systemctl --user start rkb@alpha     # then check the path that an agent uses, a
 systemctl --user enable rkb@alpha
 ```
 
-An enabled service starts when you first log in, or at boot if lingering is on for you (`loginctl enable-linger`).
+An enabled service starts after a clean stop when you first log in, or at boot if lingering is on for you (`loginctl enable-linger`).
 For maintenance, `systemctl --user stop rkb@alpha`, and go on only if `STORE.unclean` is gone.
 
 **`STORE.unclean`** exists from before the queue starts until it has stopped cleanly. It names the note and the boot of
-that run. If a start finds it, the last run crashed, or was cut off by a power loss or a stop of over 90 seconds:
+that run. If a start finds it, the last run crashed, or was cut off by a power loss or a stop of over 90 seconds. **The
+start then refuses, and you recover.** See why with `journalctl --user -u rkb@alpha`. Then run this, which recovers
+without starting the queue:
 
-- **After a reboot, the start recovers by itself,** because no process of the old run can be left. With the store locked it
-  copies the store to `STORE.crash-TIME`, checks the store with `doctor`, renames the old socket directory to
-  `SOCKET_DIR.stale-TIME`, if there is one, and the marker to `STORE.recovered-TIME`. Then it starts as usual. It deletes
-  nothing but its own unfinished copies. The copy needs as much space as the store. Remove old ones when you like.
-- **Within the same boot it refuses,** since a crash without a reboot needs a look, and so it does for a marker from before
-  this version, which names no boot. See why with `journalctl --user -u rkb@alpha`. Then this does the same recovery,
-  without starting the queue:
+```sh
+python3 -I -S -B ~/.local/lib/rkb/rkb-start --recover ~/.config/rkb/alpha.json && systemctl --user start rkb@alpha
+```
 
-  ```sh
-  python3 -I -S -B ~/.local/lib/rkb/rkb-start --recover ~/.config/rkb/alpha.json && systemctl --user start rkb@alpha
-  ```
+With the store locked, it copies the store to `STORE.crash-TIME` before anything opens it, compares every file of the copy,
+with `store.db-wal` and `store.db-shm`, and checks the store with `doctor`. Then it renames the old socket directory to
+`SOCKET_DIR.stale-TIME`, if there is one, and last the marker to `STORE.recovered-TIME`. It never uses, replaces or
+removes a copy or anything else that is there already. Each recovery, also a failed or interrupted one, can leave
+another copy as large as the store, or an unfinished one named `STORE.part-...`. Remove them yourself when you like.
 
-- **In doubt both refuse** and leave the marker: if `doctor` fails, the store is locked or is not the one in
-  `store_identity`, or the socket directory is not the one in the note. Then recover by hand as below. The note is the
-  one that the first line of the marker names, not simply the newest. Rename the marker only after every step succeeded.
+It refuses and leaves the marker if anything is in doubt:
+
+- `doctor` fails, or the store is locked, is not the one in `store_identity`, or holds a special file such as a pipe.
+- The marker is not whole. One from before this version names no boot. That is accepted here, but not by the setting below.
+- The note that the marker names does not describe the store, the socket directory and its socket as they are now. Device
+  numbers may differ after a reboot, if all differ in the same way. Without a socket directory only the store is compared,
+  and then the note may be missing.
+
+Then recover by hand as below, with the note that the first line of the marker names, not simply the newest. Rename the
+marker only after every step succeeded.
+
+### Reopen without the operator after a reboot
+
+**This is a change of policy, and off unless you choose it.** Everywhere else in this runbook a person looks at the store
+after a crash before agents may write to it again. With `"after_reboot": "recover"` in the configuration, nobody does: if
+the marker names another boot than the present one, the start does the recovery above by itself and opens the project for
+writing. `doctor` finds a damaged store, but not a write that the disk lost although it was acknowledged. Decide this for each
+store before you deploy it.
+
+It goes ahead only with complete evidence: a whole marker with a boot, and its note. Everything else, a crash within the
+same boot included, still stops for you. The default is `"after_reboot": "stop"`.
 
 Agents settle uncertain writes in every case as in step 6 below. A service that failed for another reason stays failed
 until you start it. If the queue halts itself, the service stays active until you stop it.

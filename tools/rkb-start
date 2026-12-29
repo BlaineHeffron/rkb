@@ -2,10 +2,12 @@
 """rkb-start [--recover] CONFIG: check one stopped store, run its rkb-queue, and open one project for writing.
 
 Made for rkb@.service. SIGTERM stops the queue cleanly. STORE.unclean exists from before the queue starts until it has
-stopped cleanly. After a reboot, a start recovers from the crash by itself. Within the same boot it refuses, until the
-operator runs this with --recover, which only recovers. See RUNBOOK.md.
+stopped cleanly. A start that finds it refuses, until the operator runs this with --recover, which only recovers. Only if
+the configuration says so does a start recover by itself, and then only after a reboot. See RUNBOOK.md.
 """
+import ctypes
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -16,9 +18,12 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 KEYS = {"rkb", "rkb_queue", "store", "store_identity", "socket_dir", "project"}
+OPTIONAL = {"inbox", "after_reboot"}
+BOOT = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
 
 class Refused(Exception):
@@ -67,9 +72,11 @@ def configured(path):
     owned(os.path.dirname(path), stat.S_ISDIR, 0o077)
     with open(path, encoding="utf-8") as f:
         c = json.load(f, object_pairs_hook=unique)
-    need(type(c) is dict and set(c) | {"inbox"} == KEYS | {"inbox"}
+    need(type(c) is dict and set(c) | OPTIONAL == KEYS | OPTIONAL
          and all(type(v) is str and v.isprintable() for v in c.values()),
-         "configuration needs exactly these texts: " + ", ".join(sorted(KEYS)) + ", and perhaps inbox")
+         "configuration needs exactly these texts: " + ", ".join(sorted(KEYS))
+         + ", and perhaps " + ", ".join(sorted(OPTIONAL)))
+    need(c.setdefault("after_reboot", "stop") in ("stop", "recover"), "after_reboot must be stop or recover")
     return c
 
 
@@ -104,45 +111,89 @@ def identity(store):
 
 def boot():
     with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
-        return f.read().strip()
+        found = f.read().strip()
+    need(re.fullmatch(BOOT, found), "the system does not tell its boot")
+    return found
 
 
 def named(marker, store):
-    """The note and the boot of the run that left this marker. Each is empty if the marker does not tell."""
+    """The note and the boot of the run that left this marker. An earlier version named no boot, which gives None.
+    Anything but a whole marker is refused, because it proves nothing."""
     owned(marker, stat.S_ISREG, 0o077)
-    with open(marker, encoding="utf-8") as f:
-        note, when, *_ = f.read().split("\n") + ["", ""]
-    return note if re.fullmatch(re.escape(store) + r"\.note-[0-9T.]+", note) else "", when
+    with open(marker, encoding="utf-8", newline="") as f:
+        whole = re.fullmatch(rf"({re.escape(store)}\.note-\d{{8}}T\d{{6}}\.\d{{9}})\n(?:({BOOT})\n)?", f.read(), re.ASCII)
+    need(whole, f"the last run did not end cleanly and its marker is not whole, recover by hand: {marker}")
+    return whole.groups()
 
 
-def noted(run, note):
-    """Whether the note describes this socket directory and its socket. The first field is the device, see identity."""
-    if not note or absent(note):
+def explained(store, run, note, moved):
+    """Whether the note describes this store and, if it is there, this socket directory with nothing but its socket.
+    Only if the devices may have new numbers (`moved`) may those differ, and then all in the same way."""
+    owned(note, stat.S_ISREG, 0o077)
+    with open(note, encoding="utf-8", newline="") as f:
+        rows = f.read().split("\n")
+    row = re.compile(r"\d+ \d+ \d+ [0-7]+ (directory|socket)", re.ASCII)
+    if len(rows) != 4 or rows[3] or not all(map(row.fullmatch, rows[:3])):
         return False
-    with open(note, encoding="utf-8") as f:
-        old = [line.split(" ", 1)[1:] for line in f.read().splitlines()]
-    return old[1:] == [[line.split(" ", 1)[1]] for line in describe(run)]
+    now = [describe(store, stat.S_ISDIR, "directory")]
+    if not absent(run):
+        if os.listdir(run) != ["queue.sock"]:
+            return False
+        now += [describe(run, stat.S_ISDIR, "directory"), describe(run + "/queue.sock", stat.S_ISSOCK, "socket")]
+    pairs = [(old.split(" ", 1), new.split(" ", 1)) for old, new in zip(rows, now)]
+    devices = {(old[0], new[0]) for old, new in pairs}
+    renumbered = len(devices) == len({a for a, _ in devices}) == len({b for _, b in devices})
+    return all(old[1] == new[1] for old, new in pairs) and (renumbered if moved else all(a == b for a, b in devices))
 
 
-def keep(store, old):
-    """Copy the store as the crash left it, once for each crash, before anything opens it."""
-    copy = f"{store}.crash-{old.rpartition('.note-')[2] or time.time_ns()}"
-    if absent(copy):
-        part = copy + ".part"
-        if not absent(part):
-            shutil.rmtree(part)  # an interrupted recovery left it
-        os.mkdir(part, 0o700)
-        shutil.copytree(store, part + "/store", symlinks=True)
-        os.sync()
-        os.rename(part, copy)
-        sync(os.path.dirname(copy))
+def survey(path, name=".", durable=False):
+    """Everything in a directory: type, mode, and the digest of a file or the target of a link. Can also make it durable."""
+    m = os.lstat(path)
+    if stat.S_ISLNK(m.st_mode):
+        return {name: ("link", os.readlink(path))}
+    need(stat.S_ISREG(m.st_mode) or stat.S_ISDIR(m.st_mode), f"special file: {path}")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        need(os.path.samestat(m, os.fstat(fd)), f"file was replaced: {path}")
+        if stat.S_ISDIR(m.st_mode):
+            found = {name: ("directory", stat.S_IMODE(m.st_mode))}
+            for child in os.listdir(fd):
+                found |= survey(f"{path}/{child}", f"{name}/{child}", durable)
+        else:
+            with open(fd, "rb", closefd=False) as f:
+                found = {name: ("file", stat.S_IMODE(m.st_mode), hashlib.file_digest(f, "sha256").hexdigest())}
+        if durable:
+            os.fsync(fd)
+        return found
+    finally:
+        os.close(fd)
+
+
+def publish(old, new):
+    """Rename in one step that fails if anything is at the new path. A plain rename replaces an empty directory."""
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    if rename(-100, os.fsencode(old), -100, os.fsencode(new), 1) != 0:  # AT_FDCWD, RENAME_NOREPLACE
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), new)
+    sync(os.path.dirname(new))
+
+
+def keep(store):
+    """Copy the store as the crash left it, before anything opens it. Every recovery makes a copy of its own. It gets its
+    name only once it is whole, and nothing that is there already is used, replaced or removed."""
+    before = survey(store)
+    part = tempfile.mkdtemp(prefix=os.path.basename(store) + ".part-", dir=os.path.dirname(store))
+    shutil.copytree(store, part + "/store", symlinks=True)
+    need(survey(part + "/store", durable=True) == before == survey(store), f"cannot copy the store faithfully: {part}")
+    sync(part)
+    copy = f"{store}.crash-{time.time_ns()}"
+    publish(part, copy)
     print("kept", copy, flush=True)
 
 
 def put_aside(path, new):
-    need(absent(new), f"exists: {new}")
-    os.rename(path, new)
-    sync(os.path.dirname(path))
+    publish(path, new)
     print("moved", path, "to", new, flush=True)
 
 
@@ -152,17 +203,21 @@ def check(c, marker, note, asked):
     store, run = c["store"], c["socket_dir"]
 
     def left():
-        """The note of a run that crashed, perhaps empty, or None if the last one ended cleanly."""
+        """The marker of a run that crashed, if this start may recover from it, or None if the last run ended cleanly."""
         need(absent(note), f"note exists: {note}")
         if absent(marker):
             need(absent(run), f"socket directory exists, recover first: {run}")
             return None
         old, when = named(marker, store)
-        # No process outlives its boot. Within one, only the operator can tell what happened.
-        need(asked or when not in ("", boot()), f"the last run did not end cleanly, recover first: {marker}")
-        need(absent(run) or noted(run, old) and os.listdir(run) == ["queue.sock"],
-             f"socket directory is not the one that the last run noted: {run}")
-        return old
+        # No process outlives its boot. Whether that is enough to go on alone is the operator's decision.
+        rebooted = when is not None and when != boot()
+        need(asked or rebooted and c["after_reboot"] == "recover",
+             f"the last run did not end cleanly, recover first: {marker}")
+        # Without a note nothing shows whose socket directory there is. The operator may go on if there is none.
+        if not (asked and absent(old) and absent(run)):
+            need(not absent(old) and explained(store, run, old, moved=when != boot()),
+                 f"the note of the last run does not describe what is there, recover by hand: {old}")
+        return old, when
 
     for program in (c["rkb"], c["rkb_queue"]):
         owned(program, stat.S_ISREG, 0o022, users=(0,))
@@ -181,7 +236,7 @@ def check(c, marker, note, asked):
         # Another start may have come and gone, or crashed, before the lock was ours.
         old = left()
         if old is not None:
-            keep(store, old)
+            keep(store)
 
         def rkb(*args):
             # The command shares the lock, so the store stays locked even if this process is killed.
@@ -194,6 +249,7 @@ def check(c, marker, note, asked):
         rows = rkb("--project", c["project"], "--allow-write", "projects")
         need([(row["project"], row["access"]) for row in rows] == [(c["project"], "write")], "wrong project")
         if old is not None:
+            need(left() == old, f"file was replaced: {marker}")
             now = time.time_ns()
             if not absent(run):
                 put_aside(run, f"{run}.stale-{now}")
@@ -214,24 +270,20 @@ def expect(queue, line):
     need(queue.stdout.readline() == line.encode() + b"\n", "unexpected answer or end of rkb-queue")
 
 
-def describe(run):
-    """The socket directory and its socket, as `stat -c '%d %i %u %a %F'` prints them."""
-    lines = []
-    for path, kind, name in ((run, stat.S_ISDIR, "directory"), (run + "/queue.sock", stat.S_ISSOCK, "socket")):
-        m = os.lstat(path)
-        need(kind(m.st_mode) and m.st_uid == os.geteuid(), f"unexpected: {path}")
-        lines.append(f"{m.st_dev} {m.st_ino} {m.st_uid} {stat.S_IMODE(m.st_mode):o} {name}")
-    return lines
+def describe(path, kind, name):
+    """What `stat -c '%d %i %u %a %F'` prints."""
+    m = os.lstat(path)
+    need(kind(m.st_mode) and m.st_uid == os.geteuid(), f"unexpected: {path}")
+    return f"{m.st_dev} {m.st_ino} {m.st_uid} {stat.S_IMODE(m.st_mode):o} {name}"
 
 
 def identify(c, note):
-    """Write the runbook's identity note, which begins with the store."""
-    store = c["store"]
-    owned(store, stat.S_ISDIR, 0o077)
+    """Write the runbook's identity note."""
+    store, run = c["store"], c["socket_dir"]
+    lines = [describe(store, stat.S_ISDIR, "directory"), describe(run, stat.S_ISDIR, "directory"),
+             describe(run + "/queue.sock", stat.S_ISSOCK, "socket")]
     need(identity(store) == c["store_identity"], "store was replaced")
-    m = os.lstat(store)
-    first = f"{m.st_dev} {m.st_ino} {m.st_uid} {stat.S_IMODE(m.st_mode):o} directory"
-    create(note, "\n".join([first, *describe(c["socket_dir"])]) + "\n").close()
+    create(note, "\n".join(lines) + "\n").close()
     print("noted", note, flush=True)
 
 

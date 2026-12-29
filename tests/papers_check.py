@@ -963,8 +963,8 @@ with tempfile.TemporaryDirectory() as name:
     service.stop()
 
     # With an inbox outside the store, an agent that can write files there needs nobody to attach a PDF.
-    apart, folder = new("apart"), tmp / "downloads"
-    folder.mkdir()
+    apart, folder = new("apart"), tmp / "shared" / "downloads"
+    folder.mkdir(parents=True)
     (apart / "inbox" / "demo" / "unused.pdf").write_bytes(ALPHA)
     service = Queue(apart, "--inbox", f"demo={folder}")
     host, guest = scoped("demo", socket=True), scoped("other", socket=True)
@@ -990,6 +990,12 @@ with tempfile.TemporaryDirectory() as name:
     assert host.call("inbox") == FAILED
     assert host.call("attach", request_id="3", work=item, name="new.pdf", sha256=sha(LARGE)) == "PDF is not in the inbox"
     where.chmod(0o700)
+    # Nor may a link have taken the place of a directory above it.
+    (tmp / "shared").rename(tmp / "elsewhere")
+    (tmp / "shared").symlink_to(tmp / "elsewhere")
+    assert host.call("inbox") == FAILED
+    (tmp / "shared").unlink()
+    (tmp / "elsewhere").rename(tmp / "shared")
     assert len(host.call("inbox")) == 2
     service.stop()
     print("PASS an inbox outside the store: found, used and checked each time, and only for its project")

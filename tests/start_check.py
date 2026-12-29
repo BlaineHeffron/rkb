@@ -554,117 +554,236 @@ b.start()
 b.stop()
 passed("both killed: marker and socket directory kept, next start refused")
 
-# After a reboot, a start recovers by itself: it keeps a copy, puts aside what the crash left, and serves again.
-def rebooted(library, note=None):
-    """Leave the marker of an earlier boot. It names the note of the last run, unless another text is given."""
-    old = library.marker.read_text().splitlines()[0] if note is None else note
-    library.marker.write_text(f"{old}\n00000000-0000-4000-8000-000000000000\n")
+# Recovery by --recover, or by a start after a reboot if the configuration allows that.
+EARLIER = "00000000-0000-4000-8000-000000000000"
 
 
-def crash(library):
+def crash(library, boot=EARLIER):
+    """Kill the launcher and the queue at once, and let the marker name this boot, or none."""
     queue = library.queue()
     library.process.send_signal(signal.SIGSTOP)
     os.kill(queue, signal.SIGKILL)
     library.process.kill()
     library.end(-signal.SIGKILL)
     until(lambda: is_free(library.store))
+    note, _ = library.marker.read_text().splitlines()
+    if boot != "this":
+        library.marker.write_text(note + "\n" + (boot and boot + "\n"))
+    return Path(note)
 
 
 def kept(library, what):
-    return sorted(library.store.parent.glob(f"{library.store.name}.{what}-*"))
+    return set(library.store.parent.glob(f"{library.store.name}.{what}-*"))
 
 
-d = Library("delta")
-d.start()
-writer = Agent(d, "--allow-write")
-receipt = writer.put("before")
-crash(d)
-d.refuses("did not end cleanly", stopped=False)
-assert not kept(d, "crash") and not kept(d, "recovered")
-(note,) = d.notes()
-# The device had another number before the reboot.
-first, *others = note.read_text().splitlines()
-note.write_text("\n".join("1 " + x.split(" ", 1)[1] for x in (first, *others)) + "\n")
-left = {p.name: p.read_bytes() for p in d.store.glob("store.db*")}
-rebooted(d)
-d.start()
-(copy,), (marker,), (stale,) = kept(d, "crash"), kept(d, "recovered"), sorted(d.run.parent.glob(d.run.name + ".stale-*"))
-assert {p.name: p.read_bytes() for p in (copy / "store").glob("store.db*")} == left
-assert marker.read_text().startswith(str(note)) and os.listdir(stale) == ["queue.sock"]
-assert writer.put("before") == receipt and writer.put("after")[0]["revision"] == 1
-d.stop()
-writer.close()
-assert sorted(d.titles()) == ["after", "before", "seed"]
-passed("reboot: the next start keeps a copy, puts the rest aside and serves, also with another device number")
-
-# As with a socket directory in XDG_RUNTIME_DIR, which a reboot empties. The crash may also have come before the note.
-for name in (None, f"{d.store}.note-20200101T000000.000000001", ""):
-    d.start()
-    crash(d)
-    shutil.rmtree(d.run)
-    rebooted(d, name)
-    d.start()
-    d.stop()
-assert len(kept(d, "crash")) == len(kept(d, "recovered")) == 4
-passed("reboot without a socket directory or a note")
-
-# What it cannot explain stays, and so does the marker.
-d.start()
-crash(d)
-known = d.marker.read_text().splitlines()[0]
-for change, undo in ((lambda: rebooted(d, ""), lambda: None),
-                     (lambda: rebooted(d, "/etc/passwd"), lambda: None),
-                     (lambda: rebooted(d, str(kept(d, "note")[0])), lambda: None),
-                     (lambda: (d.run / "more").touch(), lambda: (d.run / "more").unlink())):
-    rebooted(d, known)
-    change()
-    d.refuses("not the one that the last run noted", stopped=False)
-    undo()
-rebooted(d, known)
-d.marker.chmod(0o640)
-d.refuses("wrong type, owner or mode", stopped=False)
-d.marker.chmod(0o600)
-with locked(d.store):
-    d.refuses("store is in use")
-database = d.store / "store.db"
-image = database.read_bytes()
-database.write_bytes(image[:4096] + b"\xff" * 4096 + image[8192:])
-for _ in range(2):  # the copy is made once
-    d.told = False
-    d.launch()
-    assert not d.ready()
-    d.end(1)
-    assert d.marker.exists() and (d.run / "queue.sock").exists() and len(kept(d, "crash")) == 5
-database.write_bytes(image)
-d.start()
-d.stop()
-passed("reboot: an unexplained socket directory, a damaged store or a lock stops the recovery, and the marker stays")
+def everything():
+    """Every file and directory of every library, with its identity and content."""
+    return {p: (p.lstat().st_ino, p.lstat().st_mode, p.read_bytes() if p.is_file() else None)
+            for root in (w / "stores", w / "run") for p in root.rglob("*")}
 
 
-# Within one boot, and for markers of earlier versions, the operator asks for the recovery, which does not start.
 def recovery(library):
     return subprocess.run([sys.executable, "-I", "-S", "-B", START, "--recover", str(library.config)],
                           capture_output=True, text=True, timeout=PATIENCE)
 
 
+def untouched(library, why, asked=True):
+    """A start refuses and changes nothing at all. So does --recover, if `asked`."""
+    before = everything()
+    library.refuses(why)
+    if asked:
+        p = recovery(library)
+        assert p.returncode == 1 and why in p.stderr and p.stdout == "", p
+    assert everything() == before, why
+
+
+def contents(root):
+    return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+d = Library("delta")
+# Unless the configuration says otherwise, a reboot changes nothing: the operator recovers.
+d.start()
+crash(d)
+untouched(d, "did not end cleanly", asked=False)
+d.configure(after_reboot="yes")
+untouched(d, "after_reboot must be")
+d.configure(after_reboot="stop")
+untouched(d, "did not end cleanly", asked=False)
+assert recovery(d).returncode == 0
+d.values["after_reboot"] = "recover"
+d.configure()
+passed("reboot: refused by default")
+
+# Allowed, a start recovers, also if the device has another number. Directories that look like copies count for nothing.
+d.start()
+writer = Agent(d, "--allow-write")
+receipt = writer.put("before")
+note = crash(d)
+# A write that only the write-ahead log holds.
+subprocess.run([sys.executable, "-I", "-c", """import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("pragma wal_autocheckpoint=0")
+db.execute("update project set title='Only in the log'")
+os._exit(0)""", str(d.store / "store.db")], check=True)
+rows = note.read_text().splitlines()
+note.write_text("".join("1 " + x.split(" ", 1)[1] + "\n" for x in rows))
+tag = note.name.rpartition("-")[2]
+empty, partial = (Path(f"{d.store}.crash-{tag}{end}") for end in ("", ".part"))
+staged = Path(f"{d.store}.part-unknown")
+for folder in (empty, partial, staged):
+    folder.mkdir()
+for folder in (partial, staged):
+    (folder / "sentinel").write_text("not ours")
+before, left, socket_id = kept(d, "crash"), contents(d.store), (d.run / "queue.sock").lstat().st_ino
+recovered = kept(d, "recovered")
+assert left[Path("store.db-wal")] and left[Path("store.db-shm")]
+d.start()
+(copy,) = kept(d, "crash") - before
+assert contents(copy) == {Path("store") / name: data for name, data in left.items()}
+assert os.listdir(empty) == [] and (partial / "sentinel").read_text() == (staged / "sentinel").read_text() == "not ours"
+assert kept(d, "part") == {staged}
+(marker,) = kept(d, "recovered") - recovered
+assert marker.read_text() == f"{note}\n{EARLIER}\n"
+assert socket_id in {(p / "queue.sock").lstat().st_ino for p in d.run.parent.glob(d.run.name + ".stale-*")}
+assert writer.put("before") == receipt and writer.put("after")[0]["revision"] == 1
+d.stop()
+writer.close()
+assert sorted(d.titles()) == ["after", "before", "seed"]
+# The copy is a store that works, with what was only in the log.
+shutil.copytree(copy / "store", w / "copied")
+found = [json.loads(subprocess.run([programs / "rkb", "--store", w / "copied", command], capture_output=True, check=True).stdout)[0]
+         for command in ("doctor", "projects")]
+assert found[0]["integrity"] == "ok" and found[1]["title"] == "Only in the log"
+passed("reboot: a verified copy with the log, other copies and staging left alone, and service resumed")
+
+# As with a socket directory in XDG_RUNTIME_DIR, which a reboot empties.
+d.start()
+crash(d)
+shutil.rmtree(d.run)
+d.start()
+passed("reboot without a socket directory")
+
+# A marker that is not whole proves no reboot, whoever asks.
+note = crash(d)
+for text in ("", f"{note}", f"{note}\na\n", f"{note}\n{EARLIER}", f"{note}\n{EARLIER[:-1]}\n", f"{note}\n\n",
+             f"{note}\n{EARLIER.replace('0', 'A')}\n", f"{note}\n{EARLIER}\nmore\n", f"{note}\r\n{EARLIER}\r\n",
+             f"/etc/passwd\n{EARLIER}\n", f"{note}/../x\n{EARLIER}\n", f"\n{EARLIER}\n", f"{EARLIER}\n"):
+    d.marker.write_text(text)
+    untouched(d, "its marker is not whole")
+d.marker.write_text(f"{note}\n{EARLIER}\n")
+d.marker.chmod(0o640)
+untouched(d, "wrong type, owner or mode")
+d.marker.chmod(0o600)
+passed("a torn or malformed marker is kept and refused")
+
+# The note must describe the store, the socket directory and the socket.
+good = note.read_text()
+one, two, three = good.splitlines()
+
+
+def other(row, field, value="7"):
+    return " ".join(value if i == field else x for i, x in enumerate(row.split()))
+
+
+strange = "the note of the last run does not describe"
+for rows in ([other(one, 1), two, three], [one, other(two, 1), three], [one, two, other(three, 1)],
+             [other(one, 2), two, three], [one, other(two, 3), three], [one, two, other(three, 4, "directory")],
+             [other(one, 0), two, three], [one, two, other(three, 0)], [one, two], [one, two, three, three],
+             [two, one, three], []):
+    note.write_text("".join(row + "\n" for row in rows))
+    untouched(d, strange)
+note.write_text(good[:-1])
+untouched(d, strange)
+note.write_text(good)
+(d.run / "more").touch()
+untouched(d, strange)
+(d.run / "more").unlink()
+note.rename(w / "note")
+untouched(d, strange)
+(w / "note").rename(note)
+# Within one boot no device has a new number.
+note.write_text("".join(other(row, 0) + "\n" for row in (one, two, three)))
+d.marker.write_text(f"{note}\n{Path('/proc/sys/kernel/random/boot_id').read_text()}")
+p = recovery(d)
+assert p.returncode == 1 and strange in p.stderr, p
+note.write_text(good)
+d.marker.write_text(f"{note}\n{EARLIER}\n")
+with locked(d.store):
+    untouched(d, "store is in use")
+# The store's row counts without a socket directory too.
+shutil.copytree(d.run, w / "aside", ignore=lambda *_: ["queue.sock"])
+shutil.rmtree(d.run)
+note.write_text("".join(row + "\n" for row in (other(one, 1), two, three)))
+untouched(d, strange)
+note.write_text(good)
+d.start()
+passed("a note that does not describe all three is refused, and nothing moves")
+
+# Interrupted recoveries. Killed after the copy, the next one makes its own. What cannot be copied stops it.
+crash(d)
+copies = kept(d, "crash")
+slow = script(programs / "slow", f'case "$*" in *doctor*) echo > {w}/doctor; read x < {w}/gate;; esac\n'
+                                 f'exec {programs}/rkb "$@"\n')
+(w / "doctor").unlink(missing_ok=True)
+d.configure(rkb=slow)
+d.launch()
+until((w / "doctor").exists)
+d.process.kill()
+d.end(-signal.SIGKILL)
+(w / "gate").write_text("go\n")
+until(lambda: is_free(d.store))
+assert d.marker.exists() and (d.run / "queue.sock").exists() and len(kept(d, "crash") - copies) == 1
+d.configure()
+os.mkfifo(d.store / "pipe")
+d.told = False
+d.launch()
+assert not d.ready()
+d.end(1)
+assert "special file" in d.output() and d.marker.exists() and len(kept(d, "crash") - copies) == 1
+(d.store / "pipe").unlink()
+# Killed between the two moves.
+d.run.rename(w / "run" / "moved")
+d.start()
+assert len(kept(d, "crash") - copies) == 2
+crash(d)
+database = d.store / "store.db"
+image = database.read_bytes()
+database.write_bytes(image[:4096] + b"\xff" * 4096 + image[8192:])
+d.told = False
+d.launch()
+assert not d.ready()
+d.end(1)
+assert d.marker.exists() and (d.run / "queue.sock").exists() and len(kept(d, "crash") - copies) == 3
+database.write_bytes(image)
+d.start()
+d.stop()
+passed("interrupted recovery, an odd file or a damaged store: the marker stays until a recovery is complete")
+
+# Within one boot, and for markers of earlier versions, only the operator can ask, and that does not start the queue.
 d.start()
 p = recovery(d)
 assert p.returncode == 1 and "store is in use" in p.stderr and d.marker.exists()
-for text in (None, "one line"):
-    if text:
-        d.start()
-    crash(d)
-    if text:
-        d.marker.write_text(d.marker.read_text().splitlines()[0] + "\n")
-    d.refuses("did not end cleanly", stopped=False)
+d.stop()
+for boot in ("this", ""):
+    d.start()
+    crash(d, boot)
+    untouched(d, "did not end cleanly", asked=False)
     p = recovery(d)
     assert p.returncode == 0 and p.stdout.endswith("ready to start\n"), p
     assert not d.marker.exists() and not d.run.exists() and is_free(d.store)
+# Before the note is written there may be nothing to explain. Only the operator goes on then.
+d.start()
+note = crash(d)
+shutil.rmtree(d.run)
+note.rename(w / "unwritten")
+untouched(d, strange, asked=False)
+assert recovery(d).returncode == 0
 d.start()
 d.stop()
 p = recovery(d)
 assert (p.returncode, p.stdout) == (0, "ready to start\n")
-passed("--recover within one boot and for an older marker")
+passed("--recover within one boot, for an older marker and without a note")
 
 # An inbox outside the store reaches the queue.
 folder = w / "downloads"
