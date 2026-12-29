@@ -187,20 +187,34 @@ fn read_pdf(path: &Path, unreadable: &str) -> Result<Vec<u8>> {
     let data = whole(file).ok_or(unreadable)?;
     problem(&data).map_or(Ok(data), |why| Err(why.into()))
 }
-/// Reads a PDF from the operator's inbox for one project, or gives nothing if it is not there. The name can only be that
-/// of a file directly in it.
-fn receive(dir: &Path, slug: &str, name: &str) -> Result<Option<Vec<u8>>> {
+/// Where a session finds files: its store and, if the operator named one, the inbox of its project outside the store.
+#[derive(Clone, Copy)]
+pub struct Folders<'a> {
+    pub store: &'a Path,
+    pub inbox: Option<&'a Path>,
+}
+/// Whether this is a real directory of this user that nobody else may write to, at a path without links.
+pub fn is_own_folder(path: &Path) -> bool {
+    path.canonicalize().is_ok_and(|real| real == path) && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && m.uid() == crate::service::me() && m.mode() & 0o022 == 0)
+}
+/// Reads a PDF from the inbox for one project, or gives nothing if it is not there. The name can only be that of a file
+/// directly in it.
+fn receive(at: Folders, slug: &str, name: &str) -> Result<Option<Vec<u8>>> {
     if !is_pdf_name(name) {
         return Err(ABSENT.into());
     }
-    let Some(path) = inbox_of(dir, slug).map(|folder| folder.join(name)).filter(|p| fs::symlink_metadata(p).is_ok()) else {
+    let Some(path) = inbox_of(at, slug).map(|folder| folder.join(name)).filter(|p| fs::symlink_metadata(p).is_ok()) else {
         return Ok(None);
     };
     read_pdf(&path, "linked, special or unreadable file").map(Some)
 }
-/// The inbox of a project, if its name can name one and there is one with exactly that name. Where a filesystem ignores
-/// case, another project may differ only in that.
-fn inbox_of(dir: &Path, slug: &str) -> Option<PathBuf> {
+/// The inbox of a project: the one that the operator named, or else the one in the store, if the project's name can name
+/// one and there is one with exactly that name. Where a filesystem ignores case, another project may differ only in that.
+fn inbox_of(at: Folders, slug: &str) -> Option<PathBuf> {
+    if let Some(folder) = at.inbox {
+        return is_own_folder(folder).then(|| folder.into());
+    }
+    let dir = at.store;
     let safe = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
     let (all, folder) = (dir.join("inbox"), dir.join("inbox").join(slug));
     let usable = !slug.starts_with('.') && slug.bytes().all(safe) && is_folder(&all) && is_folder(&folder);
@@ -223,9 +237,10 @@ fn carriers(work: &str) -> String {
 }
 
 /// What waits in the inbox of a project, ten files at a time.
-pub fn inbox(db: &Db, dir: &Path, slug: &str, offset: usize) -> Result<Vec<String>> {
-    let Some(folder) = inbox_of(dir, slug) else {
-        return Ok(Vec::new());
+pub fn inbox(db: &Db, at: Folders, slug: &str, offset: usize) -> Result<Vec<String>> {
+    let Some(folder) = inbox_of(at, slug) else {
+        // One that the operator named must be there.
+        return if at.inbox.is_some() { Err("cannot read the inbox".into()) } else { Ok(Vec::new()) };
     };
     let entries = fs::read_dir(&folder).map_err(|_| "cannot read the inbox")?;
     let names = entries.filter_map(|e| e.ok()?.file_name().into_string().ok());
@@ -233,7 +248,7 @@ pub fn inbox(db: &Db, dir: &Path, slug: &str, offset: usize) -> Result<Vec<Strin
     names.sort();
     let mut rows = Vec::new();
     for name in names.iter().skip(offset).take(FILES) {
-        let (size, digest, why) = match receive(dir, slug, name).and_then(|data| Ok(data.ok_or(ABSENT)?)) {
+        let (size, digest, why) = match receive(at, slug, name).and_then(|data| Ok(data.ok_or(ABSENT)?)) {
             Ok(data) => (data.len().to_string(), q(&sha256(&data)), "NULL".into()),
             Err(e) => ("NULL".into(), "NULL".into(), q(&e.text)),
         };
@@ -328,7 +343,8 @@ fn place(folder: &Path, digest: &str, data: &[u8]) -> io::Result<()> {
 /// Attaches the PDF that the new record in `input` names. The file is stored before COMMIT, so a failure can only leave an
 /// unlisted file, which a retry uses. A PDF that the project already has may be gone from the inbox, but if a file of that
 /// name is there, it must be the same.
-pub fn attach(db: &Db, dir: &Path) -> Result<()> {
+pub fn attach(db: &Db, at: Folders) -> Result<()> {
+    let dir = at.store;
     let valid = db.one(
         "SELECT coalesce(j->>'kind'='note' AND json_type(j,'$.expected') IS NULL
       AND (SELECT count(*) FROM json_each(j,'$.body'))=1 AND json_type(j,'$.body.pdf')='object'
@@ -348,7 +364,7 @@ pub fn attach(db: &Db, dir: &Path) -> Result<()> {
         return Err("PDF is already attached to this work".into());
     }
     // Nothing may tell that another project has this document.
-    let received = receive(dir, &slug, &name)?;
+    let received = receive(at, &slug, &name)?;
     if received.as_ref().is_some_and(|data| sha256(data) != digest) {
         return Err("PDF in the inbox has changed".into());
     }

@@ -93,10 +93,10 @@ def scoped(slug, *, write=True, socket=False, home=None):
 
 
 class Queue:
-    def __init__(self, store):
+    def __init__(self, store, *extra):
         self.process = subprocess.Popen(
             [queue, "--store", str(store), "--socket-dir", str(run), "--peer-uid", str(os.getuid()), "--write", "demo",
-             "--write", "other", "--read", "shelf"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+             "--write", "other", "--read", "shelf", *extra], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         assert line(self.process.stdout) == b"ready, every project is held\n"
         for slug in ("demo", "other", "shelf"):
             self.tell("open " + slug, "open " + slug)
@@ -961,6 +961,44 @@ with tempfile.TemporaryDirectory() as name:
     assert json.loads(text)[0]["title"] == "Crowded" and report["entries"] == 1
     assert cli("doctor", home=crowd)[0]["documents"] == 23
     service.stop()
+
+    # With an inbox outside the store, an agent that can write files there needs nobody to attach a PDF.
+    apart, folder = new("apart"), tmp / "shared" / "downloads"
+    folder.mkdir(parents=True)
+    (apart / "inbox" / "demo" / "unused.pdf").write_bytes(ALPHA)
+    service = Queue(apart, "--inbox", f"demo={folder}")
+    host, guest = scoped("demo", socket=True), scoped("other", socket=True)
+
+    def told(server):
+        return [json.loads(x["text"]) for x in server.raw("inbox")["content"]]
+
+    assert told(host) == [[], {"folder": str(folder)}] and told(guest) == [[]]
+    where = Path(told(host)[1]["folder"])
+    (where / "new.pdf").write_bytes(ALPHA)
+    (where / "link.pdf").symlink_to(where / "new.pdf")
+    link, waiting = host.call("inbox")
+    assert link["problem"] and link["sha256"] is None and (waiting["name"], waiting["sha256"]) == ("new.pdf", sha(ALPHA))
+    item = host.call("cite", request_id="1", entry=ENTRY)[0]
+    pinned = dict(request_id="2", work=item, sha256=sha(ALPHA))
+    for name in ("link.pdf", "unused.pdf", "../downloads/new.pdf"):
+        assert type(host.call("attach", name=name, **pinned)) is str, name
+    kept = host.call("attach", name="new.pdf", **pinned)
+    assert host.call("attach", name="new.pdf", **pinned) == kept and fetch(host, kept[0]["uid"]) == ALPHA
+    assert host.call("inbox")[1]["works"] == [item["uid"]] and (where / "new.pdf").read_bytes() == ALPHA
+    # The folder is checked at each use, not only at the start.
+    where.chmod(0o770)
+    assert host.call("inbox") == FAILED
+    assert host.call("attach", request_id="3", work=item, name="new.pdf", sha256=sha(LARGE)) == "PDF is not in the inbox"
+    where.chmod(0o700)
+    # Nor may a link have taken the place of a directory above it.
+    (tmp / "shared").rename(tmp / "elsewhere")
+    (tmp / "shared").symlink_to(tmp / "elsewhere")
+    assert host.call("inbox") == FAILED
+    (tmp / "shared").unlink()
+    (tmp / "elsewhere").rename(tmp / "shared")
+    assert len(host.call("inbox")) == 2
+    service.stop()
+    print("PASS an inbox outside the store: found, used and checked each time, and only for its project")
 
     # An edit between two parts of an export: no file at all, instead of one that has a work twice and lacks another.
     busy = new("busy")

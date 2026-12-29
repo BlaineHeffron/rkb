@@ -10,6 +10,7 @@ mod tests;
 use db::{literal as q, Db};
 pub use db::{Error, Result};
 pub use service::{Policy, Service};
+use papers::Folders;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::{
     fs,
@@ -107,6 +108,8 @@ pub enum Query<'a> {
     Inbox {
         offset: usize,
     },
+    /// The inbox that the operator named outside the store, or null. Only for a session that may write.
+    Folder,
     /// Part of a record's document, from a byte onward, as hex.
     Pdf {
         uid: &'a str,
@@ -268,7 +271,7 @@ fn prepare(
     key: &Key,
     scope: Option<&str>,
     input: &str,
-    special: (Act, &Path),
+    special: (Act, Folders),
 ) -> std::result::Result<Receipt, Outcome> {
     db.query("BEGIN IMMEDIATE")
         .and_then(|_| known(db, scope))
@@ -282,7 +285,7 @@ fn prepare(
     }
 }
 /// Adds the record or revision, its links and its receipt.
-fn add(db: &Db, key: &Key, scope: Option<&str>, input: &str, (act, dir): (Act, &Path)) -> Result<Receipt> {
+fn add(db: &Db, key: &Key, scope: Option<&str>, input: &str, (act, at): (Act, Folders)) -> Result<Receipt> {
     let Key { request, payload, .. } = key;
     db.query(&format!(
         "CREATE TEMP TABLE input AS SELECT {payload} AS j, char(9,10,11,12,13,32) AS ws;"
@@ -357,7 +360,7 @@ fn add(db: &Db, key: &Key, scope: Option<&str>, input: &str, (act, dir): (Act, &
     match act {
         Act::Write => papers::guard(db)?,
         Act::Cite => papers::cite(db)?,
-        Act::Attach => papers::attach(db, dir)?,
+        Act::Attach => papers::attach(db, at)?,
     }
     db.query(&format!("INSERT INTO receipt SELECT {request},{payload},id,head FROM record,input WHERE uid=j->>'uid';"))?;
     // Read before COMMIT, so that no later failure can hide a stored write.
@@ -396,6 +399,7 @@ pub struct Session {
     scope: Option<String>,
     write: bool,
     act: Act,
+    inbox: Option<PathBuf>,
 }
 impl Session {
     pub fn open(dir: &Path, scope: Option<&str>, write: bool) -> Result<Self> {
@@ -408,7 +412,14 @@ impl Session {
             scope: scope.map(String::from),
             write,
             act: Act::Write,
+            inbox: None,
         })
+    }
+
+    /// Takes PDFs from this directory, if one is given, instead of the inbox in the store.
+    fn receiving(mut self, inbox: Option<PathBuf>) -> Self {
+        self.inbox = inbox;
+        self
     }
 
     /// Makes the write of this session one of another kind.
@@ -456,14 +467,15 @@ impl Session {
             Ok(())
         };
         let Session {
-            db, file, scope, act, ..
+            db, file, scope, act, inbox, ..
         } = self;
         if let Err(e) = allowed {
             return finish(db, Outcome::Rejected(e));
         }
         let scope = scope.as_deref();
         let key = Key::new(request, scope, input);
-        let receipt = match prepare(&db, &key, scope, input, (act, file.parent().unwrap_or(&file))) {
+        let at = Folders { store: file.parent().unwrap_or(&file), inbox: inbox.as_deref() };
+        let receipt = match prepare(&db, &key, scope, input, (act, at)) {
             Ok(receipt) => receipt,
             Err(outcome) => return finish(db, outcome),
         };
@@ -588,9 +600,17 @@ impl Session {
             Query::Bib { project, find, page, pdfs } => papers::bibliography(db, project, find, (&page, Some(pdfs)), &only("project")),
             Query::Entries { project, find, page } => papers::bibliography(db, project, find, (&page, None), &only("project")),
             Query::Inbox { offset } => match &self.scope {
-                Some(slug) if self.write => papers::inbox(db, self.dir(), slug, within(offset, 0, 1_000_000)?),
+                Some(slug) if self.write => {
+                    let at = Folders { store: self.dir(), inbox: self.inbox.as_deref() };
+                    papers::inbox(db, at, slug, within(offset, 0, 1_000_000)?)
+                }
                 _ => Err("the inbox needs a project that may be written".into()),
             },
+            Query::Folder if self.write => {
+                let folder = self.inbox.as_ref().and_then(|f| f.to_str()).map_or("NULL".into(), q);
+                db.query(&format!("SELECT json_object('folder',{folder})"))
+            }
+            Query::Folder => Err("the inbox needs a project that may be written".into()),
             Query::Pdf { uid, offset } => papers::document(db, self.dir(), uid, &only("project"), offset),
         }
     }

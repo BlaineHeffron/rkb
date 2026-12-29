@@ -116,6 +116,7 @@ need the same permissions as `rkb_write`: `--allow-write`, and with the queue al
 
 1. **You** put the PDF in the project's inbox, a directory in the store that you make once. This is the only place that
    PDFs are taken from. Agents can name a file directly in it, but no path or address, and RKB never fetches anything.
+   To let agents add PDFs themselves, [name a folder outside the store](#an-inbox-that-agents-can-fill) instead.
 
    ```sh
    mkdir -p -m 700 "$STORE/inbox" "$STORE/inbox/demo"
@@ -152,6 +153,22 @@ need the same permissions as `rkb_write`: `--allow-write`, and with the queue al
    already has does not need the file either, but if one of that name is there, it is checked and must be the same.
 
 As for `rkb_write`, repeat the same call with the same `request_id` when an answer is lost.
+
+### An inbox that agents can fill
+
+With a queue, you can name a directory as the inbox of a project that may be written, such as the one where a download
+tool saves papers:
+
+```sh
+rkb-queue --store "$STORE" --socket-dir "$RUN" --peer-uid "$(id -u)" --write demo --inbox demo=/path/to/downloads
+```
+
+It replaces the inbox in the store for that project. `rkb_inbox` then gives `{"folder": "/path/to/downloads"}` as a
+second text, so an agent with file tools of its own can copy a PDF there and attach it, without you. The folder must
+exist, outside the store, be a real directory at its canonical path, belong to you, and be writable by nobody else. This is
+checked at the start and again at each use, but not who may change the directories above it. The rules for files stay the same:
+no links, only names directly in the folder, and RKB never changes or removes them. Any agent that may write to the
+project can attach any PDF in the folder, so keep others out of it.
 
 ### Entries
 
@@ -409,6 +426,9 @@ real records. `rkb` never uses it, and `rkb-mcp` does only [when told to](#conne
 rkb-queue --store /path/to/store --socket-dir /path/to/new-dir --peer-uid "$(id -u)" --write SLUG --read OTHER
 ```
 
+`--inbox SLUG=DIR` names an [inbox outside the store](#an-inbox-that-agents-can-fill). To run the queue as a service, and for
+what it does after a crash, see the [runbook](RUNBOOK.md#run-it-as-a-service).
+
 `--write` allows reads and writes in one existing project, and `--read` only reads. Repeat them for up to eight different
 projects in all. All others are refused. `--peer-uid` names the only user that may
 connect, and must be the one running the service. That user must own the store directory, with mode `0700`, and the
@@ -455,7 +475,7 @@ A query is one of these, with every argument given, except perhaps `PDF_OFFSET`,
 `search PROJECT PHRASE KIND|- LIMIT OFFSET`, `list PROJECT KIND|- LIMIT OFFSET`, `show UID`, `links UID LIMIT OFFSET`,
 `bib PROJECT FIND|- LIMIT OFFSET [PDF_OFFSET]`, `entries PROJECT FIND|- LIMIT OFFSET`, which has the `state` of the
 bibliography in place of PDFs, `pdf UID OFFSET` for up to 512 KiB of a document as hex, or, with `ACCESS` `write`,
-`inbox OFFSET`. It sees only the project in the header. With `ACCESS` `write`, `projects` also proves that a write could start. In place
+`inbox OFFSET` or `folder`, the inbox outside the store or `null`. It sees only the project in the header. With `ACCESS` `write`, `projects` also proves that a write could start. In place
 of `rows`, the service may answer `refused` or `not_run`, on one line as below.
 
 | Status | Meaning |
@@ -497,6 +517,7 @@ python3 -I -B tests/queue_check.py "$PWD/target/release/rkb" "$PWD/target/releas
 python3 -I -B tests/adapter_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
 python3 -I -B tests/rollout_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
 python3 -I -B tests/papers_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
+python3 -I -B tests/start_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
 ```
 
 ### Connect an agent to the queue

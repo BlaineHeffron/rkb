@@ -849,7 +849,7 @@ fn restart_with_reader(t: &mut Fixture) {
         projects: &t.projects[..1],
     };
     let steps = Box::new(t.script.clone());
-    let service = Service::launch_with(&policy, &t.projects[1..], t.limits, steps).unwrap();
+    let service = Service::launch_with(&policy, (&t.projects[1..], &[]), t.limits, steps).unwrap();
     t.service = Some(service);
 }
 /// Sends a query, up to its end.
@@ -982,7 +982,7 @@ fn read_only_projects_refuse_writes() {
             peer: me(),
             projects: &own(writers),
         };
-        Service::start_with(&policy, &own(readers))
+        Service::start_with(&policy, &own(readers), &[])
     };
     let count = "name 1 to 8 different projects";
     for (writers, readers, error) in [
@@ -993,6 +993,43 @@ fn read_only_projects_refuse_writes() {
         assert_eq!(launch(writers, readers).err().unwrap().text, error);
     }
     launch(vec![], vec!["demo"]).unwrap().stop().unwrap();
+}
+
+#[test]
+fn an_inbox_outside_the_store_must_be_private_and_for_a_writer() {
+    let mut t = Fixture::new("inbox", SLOW);
+    t.stop().unwrap();
+    let folder = t.root.join("downloads");
+    fs::DirBuilder::new().mode(0o700).create(&folder).unwrap();
+    let launch = |inboxes: &[(&str, PathBuf)]| {
+        let policy = Policy {
+            store: &t.store(),
+            socket_dir: &t.root.join("new"),
+            peer: me(),
+            projects: &t.projects[..1],
+        };
+        let inboxes: Vec<_> = inboxes.iter().map(|(slug, f)| (slug.to_string(), f.clone())).collect();
+        Service::start_with(&policy, &t.projects[1..], &inboxes)
+    };
+    let refused = |inboxes: &[(&str, PathBuf)], why: &str| {
+        assert!(launch(inboxes).err().unwrap().text.starts_with(why));
+        assert!(!t.root.join("new").exists());
+    };
+    let named = "name one inbox at most";
+    refused(&[("other", folder.clone())], named);
+    refused(&[("absent", folder.clone())], named);
+    refused(&[("demo", folder.clone()), ("demo", folder.clone())], named);
+    let link = t.root.join("link");
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    let file = t.root.join("file");
+    fs::write(&file, "").unwrap();
+    for bad in [link, file, t.root.join("none"), t.store(), t.store().join("documents"), "downloads".into()] {
+        refused(&[("demo", bad)], "an inbox must be");
+    }
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o720)).unwrap();
+    refused(&[("demo", folder.clone())], "an inbox must be");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    launch(&[("demo", folder)]).unwrap().stop().unwrap();
 }
 
 #[test]

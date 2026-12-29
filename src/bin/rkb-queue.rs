@@ -7,7 +7,7 @@ use std::{
     process,
 };
 
-const HELP: &str = "rkb-queue --store DIR --socket-dir DIR --peer-uid UID [--write SLUG]... [--read SLUG]...
+const HELP: &str = "rkb-queue --store DIR --socket-dir DIR --peer-uid UID [--write SLUG]... [--read SLUG]... [--inbox SLUG=DIR]...
 commands on standard input: open SLUG | hold SLUG | stop";
 
 fn say(line: &str) {
@@ -27,6 +27,7 @@ fn obey(service: &Service, line: &str) -> Result<String> {
 fn run() -> Result<()> {
     let (mut store, mut socket_dir, mut peer) = (None, None, None);
     let (mut projects, mut read_only) = (Vec::new(), Vec::new());
+    let mut inboxes = Vec::new();
     let mut args = env::args_os().skip(1);
     while let Some(option) = args.next() {
         let value = args.next().ok_or(HELP)?;
@@ -41,6 +42,11 @@ fn run() -> Result<()> {
                 let list = if access == "--write" { &mut projects } else { &mut read_only };
                 list.push(value.into_string().map_err(|_| "arguments must be UTF-8")?)
             }
+            Some("--inbox") => {
+                let value = value.into_string().map_err(|_| "arguments must be UTF-8")?;
+                let (slug, folder) = value.split_once('=').ok_or(HELP)?;
+                inboxes.push((slug.to_string(), PathBuf::from(folder)));
+            }
             _ => return Err(HELP.into()),
         }
     }
@@ -51,7 +57,7 @@ fn run() -> Result<()> {
         peer: peer.ok_or(HELP)?,
         projects: &projects,
     };
-    let service = Service::start_with(&policy, &read_only)?;
+    let service = Service::start_with(&policy, &read_only, &inboxes)?;
     say("ready, every project is held");
     for line in io::stdin().lines() {
         match line.as_deref() {
