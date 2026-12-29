@@ -338,6 +338,20 @@ for folder, name in ("___", "repository"), ("2026-research", "repo-2026-research
     assert re.fullmatch("[a-z][a-z0-9_-]{0,63}", name)
 passed("names from digits, long, foreign or no letters")
 
+# What Cadre accepts besides is kept. Entries without a checkout still have their name and socket.
+kept = {"comment": "é \u2028", "version": 1, "projects": {
+    "epsilon": [], "other": {"checkouts": [], "socket": str(run / "rkb-epsilon-2" / "queue.sock")}},
+    "more": {"list": [None, True, 1.5, 10**30, {}], "projects": {}}}
+rich = new_map(text=json.dumps(kept))
+epsilon = repository("epsilon")
+provision(rich, epsilon)
+whole = json.loads(rich.read_text())
+assert list(whole) == list(kept)
+endpoint = whole["projects"]["epsilon-3"]["socket"]
+kept["projects"]["epsilon-3"] = {"checkouts": [str(epsilon)], "socket": str(run / "rkb-epsilon-3" / "queue.sock")}
+assert whole == kept and agent(endpoint, "epsilon-3") and "epsilon-3" in manager.enabled
+passed("other fields of the map and entries without a checkout: kept, their names and sockets not used")
+
 # Maps.
 delta = repository("delta")
 linked = repos / "linked"
@@ -348,15 +362,17 @@ for why, text in (
     ("", ""), ("", "[]"), ("", '{"version": 1, "projects": {'), ("", "[" * 100000), ("", '{"version": 1, "projects": {}} x'),
     *(("not a version 1", json.dumps(x)) for x in (
         [], {}, {"version": 1}, {"version": 2, "projects": {}}, {"version": True, "projects": {}},
-        {"version": 1.0, "projects": {}}, {"version": 1, "projects": []}, {"version": 1, "projects": {}, "more": 1})),
+        {"version": 1.0, "projects": {}}, {"version": 1, "projects": []})),
+    *(("", f'{{"version": 1, "projects": {{"a": ["{good}"]}}, "more": [{x}]}}') for x in (
+        "NaN", "Infinity", "-Infinity", "1e999", '"\\ud800"', '{"a": 1, "a": 2}')),
     ("repeats", '{"version": 1, "version": 1, "projects": {}}'),
     ("repeats", f'{{"version": 1, "projects": {{"a": ["{good}"], "a": ["{gone}"]}}}}'),
     ("repeats", f'{{"version": 1, "projects": {{"a": {{"checkouts": ["{good}"], "socket": "/a", "socket": "/b"}}}}}}'),
     *(("malformed map entry", json.dumps({"version": 1, "projects": {"a": x}})) for x in (
-        None, good, [], [1], [None], ["relative"], [good + "/"], [good + "/../q1"], ["/" + good], [good + "\n"], [good, ""],
-        {}, {"checkouts": [good]}, {"checkouts": good, "socket": "/s"}, {"checkouts": [], "socket": "/s"},
+        None, good, [1], [None], ["relative"], [good + "/"], [good + "/../q1"], ["/" + good], [good + "\n"], [good, ""],
+        {}, {"checkouts": [good]}, {"checkouts": good, "socket": "/s"}, {"checkouts": [], "socket": "s"},
         {"checkouts": [good], "socket": "s"}, {"checkouts": [good], "socket": None},
-        {"checkouts": [good], "socket": "/s", "write": True})),
+        {"checkouts": [good], "socket": "/s", "write": True}, {"checkouts": [], "socket": "/s", "write": True})),
     *(("name that Cadre refuses", json.dumps({"version": 1, "projects": {x: y}}))
       for x in ("", " ", "a\n", "a" * 65, "2026", "A", "é", "-a", "a.b") for y in ([good], {"checkouts": [good], "socket": "/s"})),
     *(("twice", json.dumps({"version": 1, "projects": x})) for x in (

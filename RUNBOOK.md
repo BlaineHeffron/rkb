@@ -251,7 +251,8 @@ for writing. It does not join a checkout to an existing project, and changes no 
 **What it refuses.** The checkout must be the canonical root of a main checkout that is yours and that not everybody can
 change. A linked worktree, a submodule or a bare repository is refused. Nothing in the repository is run, changed or taken as
 a setting. A map with anything malformed, repeated or linked is refused as a whole, even if another entry is at fault.
-A mapped checkout that no longer exists is no fault.
+A mapped checkout that no longer exists is no fault, and neither is an entry
+without checkouts. Other fields beside `version` and `projects` are kept.
 
 **Changing the map yourself.** Setups take turns through a lock on the directory of the map. Take it too, or an edit
 in the last moment before the map is replaced can be lost. An earlier one makes the setup fail:

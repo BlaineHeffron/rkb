@@ -88,11 +88,19 @@ def read(path):
         return f.read(), (m.st_dev, m.st_ino, m.st_mtime_ns, m.st_ctime_ns)
 
 
+def render(whole):
+    """The text of a map. Fails for what is not JSON, such as NaN, or not UTF-8."""
+    text = json.dumps(whole, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    text.encode()
+    return text
+
+
 def parse(text):
     """The map, the project of each root, the identities of the roots that exist, and where the sockets really are."""
     whole = json.loads(text, object_pairs_hook=start.unique)
-    need(type(whole) is dict and set(whole) == {"version", "projects"} and type(whole["version"]) is int
+    need(type(whole) is dict and set(whole) >= {"version", "projects"} and type(whole["version"]) is int
          and whole["version"] == 1 and type(whole["projects"]) is dict, "not a version 1 project map")
+    render(whole)  # before anything is made
     roots, seen, sockets = {}, set(), set()
     for slug, entry in whole["projects"].items():
         need(re.fullmatch("[a-z][a-z0-9_-]{0,63}", slug), "the map has a project name that Cadre refuses")
@@ -100,7 +108,7 @@ def parse(text):
             need(set(entry) == {"checkouts", "socket"} and plain(entry["socket"]), f"malformed map entry: {slug}")
             sockets.add(os.path.realpath(entry["socket"]))
             entry = entry["checkouts"]
-        need(type(entry) is list and entry and all(map(plain, entry)), f"malformed map entry: {slug}")
+        need(type(entry) is list and all(map(plain, entry)), f"malformed map entry: {slug}")
         for root in entry:
             need(os.path.realpath(root) == root, f"the map has a linked root: {root}")
             found = identities(root)
@@ -232,7 +240,7 @@ def provision(path, root):
         systemctl("enable", unit)
         need(state(unit) == ("loaded", "active", "enabled"), "the new service did not stay up")
         whole["projects"][name] = {"checkouts": [root], "socket": endpoint}
-        new = start.create(fresh, json.dumps(whole, indent=2, ensure_ascii=False) + "\n")
+        new = start.create(fresh, render(whole))
         need(main_checkout(root) == found, "the checkout changed during setup")
         need(parse(before[0])[1:] == parsed[1:], "a mapped checkout or socket changed during setup")
         need(read(path) == before, "the map changed during setup")
