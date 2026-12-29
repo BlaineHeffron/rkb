@@ -337,17 +337,18 @@ def serve(c, marker, asked):
             raise Refused(f"rkb-queue did not end cleanly, recover first: {marker}")
 
 
-os.umask(0o077)
-wake, waker = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
-signal.set_wakeup_fd(waker)
-for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-    signal.signal(number, lambda *_: None)
-try:
-    recover = sys.argv[1:2] == ["--recover"]
-    need(len(sys.argv) == 2 + recover, "usage: rkb-start [--recover] CONFIG")
-    config = configured(sys.argv[-1])
-    serve(config, config["store"] + ".unclean", recover)
-except Stop:
-    pass
-except (Refused, OSError, ValueError, KeyError, TypeError) as e:
-    sys.exit(f"rkb-start: {e}")
+if __name__ == "__main__":  # rkb-provision uses the functions above
+    os.umask(0o077)
+    wake, waker = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    signal.set_wakeup_fd(waker)
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, lambda *_: None)
+    try:
+        recover = sys.argv[1:2] == ["--recover"]
+        need(len(sys.argv) == 2 + recover, "usage: rkb-start [--recover] CONFIG")
+        config = configured(sys.argv[-1])
+        serve(config, config["store"] + ".unclean", recover)
+    except Stop:
+        pass
+    except (Refused, OSError, ValueError, KeyError, TypeError) as e:
+        sys.exit(f"rkb-start: {e}")
