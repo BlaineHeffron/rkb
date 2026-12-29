@@ -212,6 +212,84 @@ until you start it. If the queue halts itself, the service stays active until yo
 
 **Coming from an earlier `rkb-start`,** put the new `store_identity` in each configuration, or the start is refused.
 
+## Set up a library for a repository
+
+`tools/rkb-provision` gives one Git repository a new, empty library of its own and adds it to the project map of Cadre, so
+that agents can do this without you. Cadre calls it like this:
+
+```sh
+rkb-provision --map /path/to/projects.json --checkout /path/to/repository
+```
+
+**Install it once,** after `rkb-start` and the unit [above](#run-it-as-a-service). All programs go beside `rkb-start`. If a
+service already runs a program from that directory, stop it first:
+
+```sh
+install -m 700 target/release/rkb target/release/rkb-queue tools/rkb-mcp tools/rkb-provision ~/.local/lib/rkb/
+install -d -m 700 ~/.local/share/rkb-stores
+systemctl --user daemon-reload
+```
+
+Then set Cadre's `CADRE_RKB_PROVISIONER_PATH` to the absolute path of `~/.local/lib/rkb/rkb-provision`. The map must
+exist, with mode `0600`, and at least hold `{"version": 1, "projects": {}}`. Only you or root may be able to change the
+directories above the map, the stores and `~/.config/rkb`, not even your group. `XDG_DATA_HOME` and `XDG_CONFIG_HOME`
+replace `~/.local/share` and `~/.config`, and must be the same for the user manager.
+
+**What it does.** If the map already names the checkout, once, it changes nothing and succeeds, whatever the state of that
+library. Otherwise it makes
+
+- a name, from the directory of the checkout: `Beam Study` becomes `beam-study`, and `2026` becomes `repo-2026`, because Cadre wants a letter
+  first. If anything has that name already, such as
+  another repository's library, it takes `beam-study-2` and so on, up to 20. The map shows which is whose.
+- the store `~/.local/share/rkb-stores/NAME` with one project `NAME` and no records,
+- the configuration `~/.config/rkb/NAME.json`, with `"after_reboot": "stop"`: after a crash you recover, as for any service,
+- the service `rkb@NAME`, started and enabled, with its socket in `$XDG_RUNTIME_DIR/rkb-NAME`.
+
+It adds the checkout to the map last, once `rkb-mcp` was given exactly this project through the socket, for reading and
+for writing. It does not join a checkout to an existing project, and changes no other entry: do that yourself.
+
+**What it refuses.** The checkout must be the canonical root of a main checkout that is yours and that not everybody can
+change. A linked worktree, a submodule or a bare repository is refused. Nothing in the repository is run, changed or taken as
+a setting. A map with anything malformed, repeated or linked is refused as a whole, even if another entry is at fault.
+A mapped checkout that no longer exists is no fault.
+
+**Changing the map yourself.** Setups take turns through a lock on the directory of the map. Take it too, or an edit
+in the last moment before the map is replaced can be lost. An earlier one makes the setup fail:
+
+```sh
+flock /path/to/directory-of-map "$EDITOR" /path/to/directory-of-map/projects.json
+```
+
+### After a failed or interrupted setup
+
+A failed setup exits with status 1, stops and disables its service and leaves the map as it was. The new store and
+configuration stay, and are never used again: the next try takes the next name. It has at most 50 seconds, and 24 more to
+withdraw. If it says `PERHAPS STILL RUNNING OR ENABLED`, or was killed, look for what is left:
+
+```sh
+ls ~/.config/rkb ~/.local/share/rkb-stores
+systemctl --user list-units --all 'rkb@*'
+systemctl --user list-unit-files 'rkb@*'
+```
+
+A `NAME` made by a setup that the map does not have is such a remainder. Libraries that you set up yourself may also be
+missing there, so check the date and the configuration. While a setup runs, its library is not in the map yet either:
+hold the lock above meanwhile. Then stop it, and look whether anything was written:
+
+```sh
+systemctl --user disable --now rkb@NAME
+STORE=~/.local/share/rkb-stores/NAME
+flock -n "$STORE" ~/.local/lib/rkb/rkb --store "$STORE" stats    # [] if there are no records
+```
+
+If `$STORE.unclean` is there, [recover](#run-it-as-a-service) first. Move the store, the files `$STORE.*` and the
+configuration away together, or delete them if there are no records. To keep the library instead, start and enable the
+service, check it as in step 5 of [Start and open](#start-and-open), and add it to the map yourself, with the lock.
+A file `projects.json.new-TIME` beside the map was never used, and can be deleted while no setup runs.
+
+If the setup was interrupted just after the map was replaced, it can exit with status 1 although all is done. Trying
+again then succeeds without a change.
+
 ## Recover after a crash
 
 Agents must keep each `request_id` and its record until they have the receipt.
@@ -320,6 +398,7 @@ one that no record lists may stay in `documents`. It does no harm.
 ```sh
 python3 -I -B tests/rollout_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
 python3 -I -B tests/start_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"   # the service
+python3 -I -B tests/provision_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"   # setups, with a stand-in for systemctl
 ```
 
 This runs the steps above on disposable stores with the real queue, MCP server and archive tool. It takes the lock with

@@ -427,7 +427,8 @@ rkb-queue --store /path/to/store --socket-dir /path/to/new-dir --peer-uid "$(id 
 ```
 
 `--inbox SLUG=DIR` names an [inbox outside the store](#an-inbox-that-agents-can-fill). To run the queue as a service, and for
-what it does after a crash, see the [runbook](RUNBOOK.md#run-it-as-a-service).
+what it does after a crash, see the [runbook](RUNBOOK.md#run-it-as-a-service). `rkb-provision` sets up such a service with
+a new, empty library [for a repository](RUNBOOK.md#set-up-a-library-for-a-repository).
 
 `--write` allows reads and writes in one existing project, and `--read` only reads. Repeat them for up to eight different
 projects in all. All others are refused. `--peer-uid` names the only user that may

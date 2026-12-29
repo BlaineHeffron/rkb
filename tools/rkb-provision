@@ -1,0 +1,270 @@
+#!/usr/bin/python3 -ISB
+"""rkb-provision --map MAP --checkout ROOT: give a repository a new, empty library, and add it to Cadre's project map.
+
+Exit status 0 means that the map names this main checkout once: it already did, and nothing was changed, or it does now
+and the new service answered. Anything else is 1. Needs rkb, rkb-queue, rkb-mcp and rkb-start beside it, and the user
+unit rkb@.service. Nothing that exists is reused, changed or removed. See RUNBOOK.md.
+"""
+import fcntl
+import importlib.machinery
+import json
+import os
+import re
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+import types
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+start = types.ModuleType("rkb_start")
+importlib.machinery.SourceFileLoader("rkb_start", HERE + "/rkb-start").exec_module(start)
+Refused, need, absent, owned = start.Refused, start.need, start.absent, start.owned
+
+# Cadre kills this after 90 seconds. Setup gets 50 of them, at most 20 for its turn. Withdrawing a failure takes at most
+# three times 8 more.
+BEGAN = time.monotonic()
+TURN, SETUP, WITHDRAW = 20, 50, 8
+
+
+def run(*args, env, seconds=None, **more):
+    left = BEGAN + SETUP - time.monotonic() if seconds is None else seconds
+    need(left > 0, "out of time")
+    # A command that outlives this process must not hold its output open.
+    p = subprocess.run(args, env=env, timeout=left, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
+                       **({"stdin": subprocess.DEVNULL} | more))
+    need(p.returncode == 0, f"{os.path.basename(args[0])} failed: {p.stderr.strip()}")
+    return p.stdout
+
+
+def plain(path):
+    return (type(path) is str and path.isprintable() and os.path.isabs(path) and not path.startswith("//")
+            and os.path.normpath(path) == path)
+
+
+def identities(root):
+    """The directory and its .git, neither of them a link. A mapped checkout may be gone."""
+    found = set()
+    for path in (root, root + "/.git"):
+        try:
+            m = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            break
+        need(stat.S_ISDIR(m.st_mode), f"linked or not a directory: {path}")
+        found.add((m.st_dev, m.st_ino))
+    return found
+
+
+def main_checkout(root):
+    """Check that this is the canonical root of a main checkout, and give its identities. Unlike the library, it may be
+    writable by a group."""
+    need(plain(root) and os.path.realpath(root, strict=True) == root, "checkout is not a canonical absolute path")
+    found = identities(root)
+    need(len(found) == 2, "checkout has no .git directory")
+    path = root + "/.git"
+    while True:
+        m = os.lstat(path)
+        users = (os.geteuid(),) if path.startswith(root) else (os.geteuid(), 0)
+        need(m.st_uid in users and not m.st_mode & 0o002, f"others could change this directory: {path}")
+        if path == "/":
+            break
+        path = os.path.dirname(path)
+    # This reads the repository's configuration, but runs nothing that is named there.
+    said = run("git", "rev-parse", "--path-format=absolute", "--is-bare-repository", "--show-toplevel", "--git-dir",
+               "--git-common-dir", cwd=root, env={"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C",
+                                                  "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
+    need(said == f"false\n{root}\n{root}/.git\n{root}/.git\n", "not the root of a main checkout")
+    return found
+
+
+def read(path):
+    """The map's text, and what shows whether it is still the same file."""
+    owned(path, stat.S_ISREG, 0o077)
+    with open(path, encoding="utf-8", newline="") as f:
+        m = os.fstat(f.fileno())
+        need(m.st_nlink == 1, "the map has another name")
+        return f.read(), (m.st_dev, m.st_ino, m.st_mtime_ns, m.st_ctime_ns)
+
+
+def parse(text):
+    """The map, the project of each root, the identities of the roots that exist, and where the sockets really are."""
+    whole = json.loads(text, object_pairs_hook=start.unique)
+    need(type(whole) is dict and set(whole) == {"version", "projects"} and type(whole["version"]) is int
+         and whole["version"] == 1 and type(whole["projects"]) is dict, "not a version 1 project map")
+    roots, seen, sockets = {}, set(), set()
+    for slug, entry in whole["projects"].items():
+        need(re.fullmatch("[a-z][a-z0-9_-]{0,63}", slug), "the map has a project name that Cadre refuses")
+        if type(entry) is dict:
+            need(set(entry) == {"checkouts", "socket"} and plain(entry["socket"]), f"malformed map entry: {slug}")
+            sockets.add(os.path.realpath(entry["socket"]))
+            entry = entry["checkouts"]
+        need(type(entry) is list and entry and all(map(plain, entry)), f"malformed map entry: {slug}")
+        for root in entry:
+            need(os.path.realpath(root) == root, f"the map has a linked root: {root}")
+            found = identities(root)
+            need(root not in roots and not seen & found, f"the map has a root twice: {root}")
+            roots[root] = slug
+            seen |= found
+    return whole, roots, seen, sockets
+
+
+def systemctl(*args, seconds=None):
+    names = ("PATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS", "LANG")
+    return run("systemctl", "--user", *args, seconds=seconds,
+               env={k: os.environ[k] for k in names if k in os.environ} | {"XDG_RUNTIME_DIR": RUNTIME})
+
+
+def state(unit, seconds=None):
+    said = systemctl("show", "--property=LoadState,ActiveState,UnitFileState", unit, seconds=seconds)
+    found = dict(line.split("=", 1) for line in said.splitlines())
+    return found["LoadState"], found["ActiveState"], found["UnitFileState"]
+
+
+def answers(endpoint, slug):
+    """Whether an agent would get exactly this project, for reading and for writing."""
+    for extra, scope in ([], {"version": 1, "project": slug}), (
+            ["--allow-write"], {"version": 2, "project": slug, "access": "write"}):
+        said = run(sys.executable, "-I", "-S", "-B", HERE + "/rkb-mcp", "--socket", endpoint, "--project", slug, *extra,
+                   env={}, stdin=None, input='{"jsonrpc":"2.0","id":1,"method":"initialize"}\n')
+        need(json.loads(said)["result"]["capabilities"] == {"tools": {}, "experimental": {"rkb/project-scope": scope}},
+             "the new service does not confirm its scope")
+
+
+def choose(root, slugs, sockets):
+    """A name that nothing has yet, from the name of the checkout's directory. Cadre wants a letter first."""
+    base = re.sub("[^a-z0-9]+", "-", os.path.basename(root).lower())[:40].strip("-") or "repository"
+    base = "repo-" + base if base[0].isdigit() else base
+    stores = os.listdir(STORES)
+    for i in range(1, 21):
+        name = base if i == 1 else f"{base}-{i}"
+        if (name in slugs or any(x == name or x.startswith(name + ".") for x in stores)
+                or any(x.startswith(f"{RUNTIME}/rkb-{name}/") for x in sockets)
+                or not absent(f"{CONFIGS}/{name}.json") or not absent(f"{RUNTIME}/rkb-{name}")):
+            continue
+        load, active, enabled = state(f"rkb@{name}.service")
+        need(load == "loaded", "the user unit rkb@.service is not installed")
+        if (active, enabled) == ("inactive", "disabled"):
+            return name
+    raise Refused(f"twenty libraries or remains of failed setups are named {base}")
+
+
+def create(name):
+    """Make the store with its one empty project, and the configuration of its service."""
+    store = f"{STORES}/{name}"
+    run(HERE + "/rkb", "--store", store, "init", env={})
+    # No command of rkb makes a project without a record. Nothing else knows this store yet.
+    db = sqlite3.connect(store + "/store.db")
+    try:
+        with db:
+            db.execute("INSERT INTO project VALUES(?,?)", (name, name))
+    finally:
+        db.close()
+    start.sync(store)
+    start.sync(STORES)
+    start.create(f"{CONFIGS}/{name}.json", json.dumps({
+        "rkb": HERE + "/rkb", "rkb_queue": HERE + "/rkb-queue", "store": store, "store_identity": start.identity(store),
+        "socket_dir": f"{RUNTIME}/rkb-{name}", "project": name, "after_reboot": "stop"}, indent=2) + "\n").close()
+
+
+def ours(path, new):
+    """Whether the path names the file made here, if one was made."""
+    try:
+        return new is not None and os.path.samestat(os.lstat(path), os.fstat(new.fileno()))
+    except FileNotFoundError:
+        return False
+
+
+def withdraw(unit):
+    """Leave no service of a failed setup behind. Its files stay."""
+    for number in SIGNALS:
+        signal.signal(number, signal.SIG_IGN)
+    for verb in ("disable", "stop"):
+        try:
+            systemctl(verb, unit, seconds=WITHDRAW)
+        except (Refused, OSError, subprocess.SubprocessError):
+            pass  # what counts is the state
+    try:
+        _, active, enabled = state(unit, seconds=WITHDRAW)
+        gone = active in ("inactive", "failed") and enabled == "disabled"
+    except (Refused, OSError, ValueError, KeyError, subprocess.SubprocessError):
+        gone = False
+    print(f"rkb-provision: {unit} is", "stopped and disabled, its files stay" if gone else "PERHAPS STILL RUNNING OR ENABLED",
+          file=sys.stderr)
+
+
+def provision(path, root):
+    found = main_checkout(root)
+    if root in parse(read(path)[0])[1]:
+        return
+    # The map is replaced, so its directory carries the lock.
+    turn = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+    while True:
+        try:
+            fcntl.flock(turn, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            need(time.monotonic() < BEGAN + TURN, "another setup is still running")
+            time.sleep(0.05)
+    before = read(path)
+    parsed = parse(before[0])
+    whole, roots, seen, sockets = parsed
+    if root in roots:
+        return
+    need(not seen & found, "the map has this checkout under another name")
+
+    for program in ("rkb", "rkb-queue", "rkb-mcp", "rkb-start"):
+        owned(f"{HERE}/{program}", stat.S_ISREG, 0o022, users=(0,))
+    for folder in (STORES, CONFIGS, RUNTIME):
+        owned(folder, stat.S_ISDIR, 0o077)
+    for folder in (STORES, CONFIGS, RUNTIME, HERE, path):
+        need(os.path.commonpath([folder, root]) != root, f"inside the checkout: {folder}")
+    name = choose(root, whole["projects"], sockets)
+    unit, endpoint = f"rkb@{name}.service", f"{RUNTIME}/rkb-{name}/queue.sock"
+    need(len(os.fsencode(endpoint)) < 108, "XDG_RUNTIME_DIR is too long for a socket")
+    create(name)
+
+    fresh, new = f"{path}.new-{time.time_ns()}", None
+    try:
+        systemctl("start", unit)
+        answers(endpoint, name)
+        systemctl("enable", unit)
+        need(state(unit) == ("loaded", "active", "enabled"), "the new service did not stay up")
+        whole["projects"][name] = {"checkouts": [root], "socket": endpoint}
+        new = start.create(fresh, json.dumps(whole, indent=2, ensure_ascii=False) + "\n")
+        need(main_checkout(root) == found, "the checkout changed during setup")
+        need(parse(before[0])[1:] == parsed[1:], "a mapped checkout or socket changed during setup")
+        need(read(path) == before, "the map changed during setup")
+        start.same(fresh, new)
+        os.replace(fresh, path)
+        start.same(path, new)
+        start.sync(os.path.dirname(path))
+    except BaseException:
+        # Once the map names the service, it stays, whatever went wrong after that.
+        if not ours(path, new):
+            withdraw(unit)
+        raise
+    finally:
+        if ours(fresh, new):
+            os.unlink(fresh)
+
+
+def interrupted(*_):
+    raise Refused("interrupted")
+
+
+os.umask(0o077)
+SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+try:
+    for number in SIGNALS:
+        signal.signal(number, interrupted)
+    need(len(sys.argv) == 5 and sys.argv[1::2] == ["--map", "--checkout"],
+         "usage: rkb-provision --map ABSOLUTE_MAP --checkout CANONICAL_MAIN_ROOT")
+    HOME = os.environ["HOME"]
+    STORES = (os.environ.get("XDG_DATA_HOME") or HOME + "/.local/share") + "/rkb-stores"
+    CONFIGS = (os.environ.get("XDG_CONFIG_HOME") or HOME + "/.config") + "/rkb"
+    RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.geteuid()}"
+    provision(sys.argv[2], sys.argv[4])
+except (Refused, OSError, ValueError, KeyError, TypeError, RecursionError, sqlite3.Error, subprocess.SubprocessError) as e:
+    sys.exit(f"rkb-provision: {e}")
