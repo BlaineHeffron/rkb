@@ -78,7 +78,8 @@ The example serves one project, `demo`, for reading. Every project you name must
    ```
 
    Each start gets a new note. Without `noted`, type `stop`, do not use that note, and find out why.
-4. **Type `open demo`** and wait for the answer `open demo`. Do this yourself each time. Do not script it.
+4. **Type `open demo`** and wait for the answer `open demo`. Do this yourself each time. Do not script it, except with
+   the [service](#run-it-as-a-service), which first makes the checks of these steps.
 5. **Check the whole path that an agent uses.** This must print a line and succeed:
 
    ```sh
@@ -121,6 +122,77 @@ Only agents started with `--allow-write` can then write. The others still only r
 
 Other domains have their own queue and are not affected.
 
+## Run it as a service
+
+`tools/rkb-start` does the steps above for one store and one project, under a systemd user service. It checks the paths and
+the store, starts the queue, writes the note, opens the project for writing and then waits. When the service stops, it
+types `stop`. Do not start a queue for that store by hand while the service runs.
+
+Install it once for each user, with the queue of each store stopped cleanly:
+
+```sh
+install -d -m 700 ~/.local/lib/rkb ~/.config/rkb ~/.config/systemd/user
+install -m 600 tools/rkb-start ~/.local/lib/rkb/
+install -m 600 tools/rkb@.service ~/.config/systemd/user/
+```
+
+Then write `~/.config/rkb/alpha.json` with mode `0600` for each store. `inbox` is
+[optional](README.md#an-inbox-that-agents-can-fill), and nothing else is:
+
+```json
+{
+  "rkb": "/path/to/programs/rkb",
+  "rkb_queue": "/path/to/programs/rkb-queue",
+  "store": "/path/to/stores/alpha",
+  "store_identity": "FILESYSTEM INODE",
+  "socket_dir": "/run/user/UID/rkb-alpha",
+  "project": "demo",
+  "inbox": "/path/to/downloads"
+}
+```
+
+`store_identity` is what this prints. It does not use the device number, which can change at a reboot:
+
+```sh
+echo "$(stat -f -c %i "$STORE") $(stat -c %i "$STORE")"
+```
+
+All paths must be canonical, and only you or root may be able to change the directories above them. A `socket_dir` in
+`/run/user/UID` is gone after a reboot, so nothing of it needs to be recovered.
+
+```sh
+systemctl --user daemon-reload
+systemctl --user start rkb@alpha     # then check the path that an agent uses, as in step 5 above
+systemctl --user enable rkb@alpha
+```
+
+An enabled service starts when you first log in, or at boot if lingering is on for you (`loginctl enable-linger`).
+For maintenance, `systemctl --user stop rkb@alpha`, and go on only if `STORE.unclean` is gone.
+
+**`STORE.unclean`** exists from before the queue starts until it has stopped cleanly. It names the note and the boot of
+that run. If a start finds it, the last run crashed, or was cut off by a power loss or a stop of over 90 seconds:
+
+- **After a reboot, the start recovers by itself,** because no process of the old run can be left. With the store locked it
+  copies the store to `STORE.crash-TIME`, checks the store with `doctor`, renames the old socket directory to
+  `SOCKET_DIR.stale-TIME`, if there is one, and the marker to `STORE.recovered-TIME`. Then it starts as usual. It deletes
+  nothing but its own unfinished copies. The copy needs as much space as the store. Remove old ones when you like.
+- **Within the same boot it refuses,** since a crash without a reboot needs a look, and so it does for a marker from before
+  this version, which names no boot. See why with `journalctl --user -u rkb@alpha`. Then this does the same recovery,
+  without starting the queue:
+
+  ```sh
+  python3 -I -S -B ~/.local/lib/rkb/rkb-start --recover ~/.config/rkb/alpha.json && systemctl --user start rkb@alpha
+  ```
+
+- **In doubt both refuse** and leave the marker: if `doctor` fails, the store is locked or is not the one in
+  `store_identity`, or the socket directory is not the one in the note. Then recover by hand as below. The note is the
+  one that the first line of the marker names, not simply the newest. Rename the marker only after every step succeeded.
+
+Agents settle uncertain writes in every case as in step 6 below. A service that failed for another reason stays failed
+until you start it. If the queue halts itself, the service stays active until you stop it.
+
+**Coming from an earlier `rkb-start`,** put the new `store_identity` in each configuration, or the start is refused.
+
 ## Recover after a crash
 
 Agents must keep each `request_id` and its record until they have the receipt.
@@ -158,7 +230,7 @@ that already run may go on.
      store=$1 run=$2 note=$3 stale=$4
      gone() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
      noted() {
-       now=$(stat -c "%d %i %u %a %F" -- "$store" "$1" "$1/queue.sock") && old=$(cat -- "$note") && [ "$now" = "$old" ]
+       now=$(stat -c "%i %u %a %F" -- "$store" "$1" "$1/queue.sock") && old=$(cut -d " " -f 2- -- "$note") && [ "$now" = "$old" ]
      }
      [ -d "${run%/*}" ] && [ -x "${run%/*}" ] || exit 1
      if gone "$run"; then echo absent; exit 0; fi
@@ -167,6 +239,7 @@ that already run may go on.
    ' sh "$STORE" "$RUN" "$NOTE" "$STALE"
    ```
 
+   The comparison leaves out the first field of the note, the device, whose number can change at a reboot.
    Go on only after `moved`, or after `absent` if you have checked that `$RUN` is the right path. Otherwise something is
    uncertain: a link, another store's or a replaced directory, extra files, or no note from the last start. Delete and move nothing. Find out
    what it is, or leave it there and use a new path for `RUN`, also in the configuration of the agents.
@@ -227,6 +300,7 @@ one that no record lists may stay in `documents`. It does no harm.
 
 ```sh
 python3 -I -B tests/rollout_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
+python3 -I -B tests/start_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"   # the service
 ```
 
 This runs the steps above on disposable stores with the real queue, MCP server and archive tool. It takes the lock with

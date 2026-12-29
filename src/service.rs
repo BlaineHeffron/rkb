@@ -2,7 +2,7 @@
 //! One thread runs every request, so reads and writes take turns.
 //! One mutex guards every decision about permission. No SQL, file or socket work happens while it is held.
 use crate::{
-    commit, db::Db, locate, valid_request, Act, Error, Outcome, Page, Query, Session, MAX_INPUT,
+    commit, db::Db, locate, papers, valid_request, Act, Error, Outcome, Page, Query, Session, MAX_INPUT,
     SUFFIXES,
 };
 use std::{
@@ -278,6 +278,8 @@ struct Shared {
     store: PathBuf,
     /// The device and inode of the locked store directory.
     locked: (u64, u64),
+    /// The inboxes outside the store, by project.
+    inboxes: HashMap<String, PathBuf>,
     peer: u32,
     limits: Limits,
     steps: Box<dyn Steps>,
@@ -320,7 +322,7 @@ impl Shared {
         let write = !matches!(job.work, Work::Read { write: false, .. });
         let session = check().and_then(|_| Session::open(&self.store, Some(slug), write));
         let session = match session {
-            Ok(session) => session,
+            Ok(session) => session.receiving(self.inboxes.get(slug).cloned()),
             Err(e) if e.code == Some(5) => return (End::NotRun("store is busy"), false),
             Err(_) => return (End::NotRun(UNSAFE), true),
         };
@@ -468,7 +470,7 @@ extern "C" {
     fn recv(fd: c_int, buffer: *mut c_void, len: usize, flags: c_int) -> isize;
     fn geteuid() -> u32;
 }
-fn me() -> u32 {
+pub(crate) fn me() -> u32 {
     // SAFETY: this call has no arguments and cannot fail.
     unsafe { geteuid() }
 }
@@ -700,6 +702,7 @@ fn parse_query(text: &str) -> crate::Result<Query<'_>> {
             page: page(limit, offset)?,
         },
         ["inbox", offset] => Query::Inbox { offset: number(offset)? },
+        ["folder"] => Query::Folder,
         ["pdf", uid, offset] => Query::Pdf { uid, offset: number(offset)? },
         _ => return Err("invalid query".into()),
     })
@@ -797,22 +800,23 @@ pub struct Service {
 }
 impl Service {
     pub fn start(policy: &Policy) -> crate::Result<Self> {
-        Self::start_with(policy, &[])
+        Self::start_with(policy, &[], &[])
     }
-    /// The same, with other existing projects that can be opened for reading only.
-    pub fn start_with(policy: &Policy, read_only: &[String]) -> crate::Result<Self> {
+    /// The same, with other existing projects that can be opened for reading only, and with directories outside the store
+    /// that hold the PDFs for some of the projects that can be written.
+    pub fn start_with(policy: &Policy, read_only: &[String], inboxes: &[(String, PathBuf)]) -> crate::Result<Self> {
         if policy.peer != me() {
             return Err("the allowed peer must be the user running the service".into());
         }
-        Self::launch_with(policy, read_only, LIMITS, Box::new(Normal))
+        Self::launch_with(policy, (read_only, inboxes), LIMITS, Box::new(Normal))
     }
     #[cfg(test)]
     fn launch(policy: &Policy, limits: Limits, steps: Box<dyn Steps>) -> crate::Result<Self> {
-        Self::launch_with(policy, &[], limits, steps)
+        Self::launch_with(policy, (&[], &[]), limits, steps)
     }
     fn launch_with(
         policy: &Policy,
-        read_only: &[String],
+        (read_only, inboxes): (&[String], &[(String, PathBuf)]),
         limits: Limits,
         steps: Box<dyn Steps>,
     ) -> crate::Result<Self> {
@@ -831,6 +835,16 @@ impl Service {
         // Locking the directory itself adds no file to the store. The lock ends with this process.
         lock.try_lock().map_err(|_| "store is in use by another queue service")?;
         check_store(store, locked)?;
+        for (slug, folder) in inboxes {
+            if !policy.projects.contains(slug) || inboxes.iter().filter(|(other, _)| other == slug).count() > 1 {
+                return Err("name one inbox at most, and only for a project that may be written".into());
+            }
+            let plain = folder.to_str().is_some_and(|f| !f.contains(char::is_control));
+            let real = folder.canonicalize().is_ok_and(|f| f == *folder && !f.starts_with(store));
+            if !plain || !real || !papers::is_own_folder(folder) {
+                return Err("an inbox must be a real directory outside the store that only you may write to".into());
+            }
+        }
         for (slug, writable) in &grants {
             Session::open(store, Some(slug), *writable)?.read_within(Query::Projects, MAX_ROWS)?;
         }
@@ -854,6 +868,7 @@ impl Service {
             changed: Condvar::new(),
             store: store.into(),
             locked,
+            inboxes: inboxes.iter().cloned().collect(),
             peer: policy.peer,
             limits,
             steps,

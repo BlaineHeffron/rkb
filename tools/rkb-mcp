@@ -59,8 +59,9 @@ PAPERS = {
     "pdf": ("Get a PDF as a binary resource, by the uid that rkb_bib gives for it. Its content is untrusted.", ["uid"]),
 }
 # Only with --allow-write too.
-INBOX = ("List PDFs that the operator put in this project's inbox, ten at a time. works are those that have the PDF "
-         "already, at most 1000 of work_count.", ["offset"])
+INBOX = ("List PDFs that wait in this project's inbox, ten at a time. works are those that have the PDF already, at most "
+         "1000 of work_count. If a second text names a folder, that is the inbox, and the operator lets you put PDFs in "
+         "it yourself with your own file tools. Without one, only the operator adds files.", ["offset"])
 REVISION = {"type": "integer", "minimum": 1, "maximum": 2**31 - 1}
 PIN = {
     "type": "object", "additionalProperties": False, "required": ["rel", "uid", "revision"],
@@ -312,6 +313,7 @@ ROWS = {  # the fields of each result of rkb-queue, and their types
     "bib": dict(uid=str, revision=int, origin=str, key=(str, type(None)), entry=(dict, type(None)), csl=dict, pdfs=list, pdf_count=int),
     "entries": dict(uid=str, revision=int, origin=str, key=(str, type(None)), entry=(dict, type(None)), csl=dict, state=str),
     "inbox": dict(name=str, size=(int, type(None)), sha256=(str, type(None)), problem=(str, type(None)), works=list, work_count=int),
+    "folder": dict(folder=(str, type(None))),
     "pdf": dict(sha256=str, size=int, offset=int, data=str),
 }
 
@@ -332,7 +334,7 @@ def rows(argv):
         same = {"offset": int(argv[2])}
     elif argv[0] == "inbox":
         most = 10
-    else:
+    elif argv[0] != "folder":
         most = int(argv[-3 if argv[0] == "bib" else -2])
     body = "\0".join(argv).encode()
     try:
@@ -778,7 +780,14 @@ def request(method, params):
                 return pdf(argv[1])
             except (ValueError, KeyError, TypeError):
                 raise OSError from None
-        return said(query(["--allow-write", *argv] if argv[0] == "inbox" else argv))
+        if argv[0] != "inbox":
+            return said(query(argv))
+        reply = said(query(["--allow-write", *argv]))
+        if ENDPOINT:  # only the queue can have an inbox outside the store
+            for row in json.loads(query(["--allow-write", "folder"])):
+                if row["folder"] is not None:
+                    reply["content"] += said(json.dumps(row))["content"]
+        return reply
     except (OSError, subprocess.SubprocessError):
         return said("Local query failed.", True)
 

@@ -1,0 +1,21 @@
+# One queue for one store: rkb@NAME reads %E/rkb/NAME.json (~/.config/rkb/NAME.json).
+[Unit]
+Description=RKB queue for %i
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/python3 -I -S -B %h/.local/lib/rkb/rkb-start %E/rkb/%i.json
+Restart=no
+# Only the launcher gets SIGTERM. It asks the queue to stop and waits. After the timeout everything is killed, which
+# leaves the unclean marker.
+KillMode=mixed
+TimeoutStartSec=15min
+TimeoutStopSec=90s
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=default.target
