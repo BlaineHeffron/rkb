@@ -44,13 +44,18 @@ def adapter(*args, **options):
                           text=True, timeout=PATIENCE, env=dict(clean, RKB_HOME=str(store)), **options)
 
 
-def tool(name, **arguments):
+def attempt(name, **arguments):
     """Call rkb-mcp as another agent would, over the same connection."""
     message = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="rkb_" + name, arguments=arguments))
     done = adapter(tmp / "rkb-mcp", more=["--allow-write"], input=json.dumps(message) + "\n")
     result = json.loads(done.stdout)["result"]
-    assert not result.get("isError"), result
-    return json.loads(result["content"][0]["text"])
+    return not result.get("isError"), result["content"][0]["text"]
+
+
+def tool(name, **arguments):
+    ok, text = attempt(name, **arguments)
+    assert ok, text
+    return json.loads(text)
 
 
 def add(name, **record):
@@ -361,8 +366,11 @@ def numbers():
     known = (("hep-th/9901001v2", "hep-th/9901001", "v2"), ("math.GT/0309136", "math/0309136", None),
              ("arXiv:cond-mat.str-el/9901002v1", "cond-mat/9901002", "v1"), ("0704.0001", "0704.0001", None),
              ("https://arxiv.org/abs/q-alg/9501001v3", "q-alg/9501001", "v3"), ("2104.12345v12", "2104.12345", "v12"),
-             ("https://doi.org/10.48550/arXiv.2104.00001", "2104.00001", None))
-    others = ("pubmed/1234567", "PubMed/9901001", "dataset/2104001", "math/9913001", "1234.5678", "2104.1234", "0704.00001")
+             ("https://doi.org/10.48550/arXiv.2104.00001", "2104.00001", None), ("math/0703001v2", "math/0703001", "v2"),
+             ("physics.flu-dyn/0612001v1", "physics/0612001", "v1"), ("arXiv:math.unknown/9901003", "math/9901003", None))
+    others = ("pubmed/1234567", "PubMed/9901001", "dataset/2104001", "math/9913001", "1234.5678", "2104.1234", "0704.00001",
+              "cs.not-an-archive/9901001", "math.unknown/9901001", "hep-th.GT/9901001", "math/0704001", "math/0712001",
+              "0701.0001", "0703.0001")
     refs = [add(f"number-{n}", kind="work", title=f"Numbered {n}", text="x", body=dict(id=text))
             for n, text in enumerate([text for text, _, _ in known] + list(others))]
     books = {b["work"]["uid"]: b for b in run("inventory")}
@@ -395,7 +403,14 @@ def conflicts():
     for name in ("Shared-1", "Shared-2"):  # RKB gives neither as key
         imported(name, dict(csl={"type": "book", "title": name, "citation-key": "Shared"}))
     unplanned("citation key", [first, dict(second, **{"citation-key": "shared"})], "--sources-only")
-    before += 2
+    # RKB compares a key that is not text as SQLite writes it. The newest of these is found first.
+    scalars = ((0, "0"), (False, "0"), (True, "1"), (2020, "2020"), (1.5, "1.5"), (1e20, "1.0e+20"))
+    for n, (value, key) in enumerate(scalars):
+        ref = imported(f"Scalar {9 - n}", dict(csl={"type": "book", "title": f"Scalar {9 - n}", "citation-key": value}))
+        unplanned(f"work {ref['uid']} has this citation key", [first, dict(second, **{"citation-key": key})], "--sources-only")
+        ok, text = attempt("cite", request_id=f"scalar-{n}", entry={"title": "Scalar", "citation-key": key})
+        assert not ok and "DUPLICATE citation key" in text, (value, text)
+    before += 2 + len(scalars)
     rows = [dict(key="a", source=first), dict(key="b", source=second), record("n", "note", "context", "a", x="\0")]
     doc = plan(rows, batch="audit-06")
     bent = json.loads(json.dumps(doc))

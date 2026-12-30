@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import unicodedata
@@ -90,25 +91,36 @@ def title_key(text):
 ARCHIVES = ("acc-phys|adap-org|alg-geom|ao-sci|astro-ph|atom-ph|bayes-an|chao-dyn|chem-ph|cmp-lg|comp-gas|cond-mat|cs|dg-ga|"
             "funct-an|gr-qc|hep-ex|hep-lat|hep-ph|hep-th|math|math-ph|mtrl-th|nlin|nucl-ex|nucl-th|patt-sol|physics|"
             "plasm-ph|q-alg|q-bio|quant-ph|solv-int|supr-con")
+SUBJECTS = {
+    "cond-mat": "dis-nn mes-hall mtrl-sci other quant-gas soft stat-mech str-el supr-con",
+    "cs": "ai ar cc ce cg cl cr cv cy db dc dl dm ds et fl gl gr gt hc ir it lg lo ma mm ms na ne ni oh os pf pl ro sc sd se "
+          "si sy",
+    "math": "ac ag ap at ca co ct cv dg ds fa gm gn gr gt ho it kt lo mg mp na nt oa oc pr qa ra rt sg sp st",
+    "nlin": "ao cd cg ps si",
+    "physics": "acc-ph ao-ph app-ph atm-clus atom-ph bio-ph chem-ph class-ph comp-ph data-an ed-ph flu-dyn gen-ph geo-ph "
+               "hist-ph ins-det med-ph optics plasm-ph pop-ph soc-ph space-ph",
+    "q-bio": "bm cb gn mn nc ot pe qm sc to"}
 # All versions of an arXiv paper are one work, but which one was read is part of its provenance.
 ARXIV = re.compile(r"(arxiv:\s*|https?://(?:www\.)?arxiv\.org/(?:abs|pdf)/"
                    r"|(?:doi:\s*|https?://(?:dx\.)?doi\.org/)?10\.48550/arxiv\.)?"
-                   rf"(?:({ARCHIVES})(?:\.[a-z-]+)?/([0-9]{{7}})|([0-9]{{4}}\.[0-9]{{4,5}}))"
+                   rf"(?:({ARCHIVES})(?:\.([a-z-]+))?/([0-9]{{7}})|([0-9]{{4}}\.[0-9]{{4,5}}))"
                    r"(v[1-9][0-9]*)?(?:\.pdf)?", re.I | re.A)
-# The year and month that begin a number, and the length that it had then.
-DATED = re.compile(r"[a-z-]+/(?:9[1-9]|0[0-7])(?:0[1-9]|1[0-2])[0-9]{3}"
-                   r"|(?:0[7-9]|1[0-4])(?:0[1-9]|1[0-2])\.[0-9]{4}|(?:1[5-9]|[2-9][0-9])(?:0[1-9]|1[0-2])\.[0-9]{5}")
+# The year and month that begin a number, and the form that it had then: the new one since April 2007.
+DATED = re.compile(r"[a-z-]+/(?:(?:9[1-9]|0[0-6])(?:0[1-9]|1[0-2])|070[1-3])[0-9]{3}"
+                   r"|(?:07(?:0[4-9]|1[0-2])|(?:0[89]|1[0-4])(?:0[1-9]|1[0-2]))\.[0-9]{4}"
+                   r"|(?:1[5-9]|[2-9][0-9])(?:0[1-9]|1[0-2])\.[0-9]{5}")
 ARXIV_FIELDS = ("arXiv", "arxiv", "arxiv_id")
 
 
 def arxiv(field, value):
-    """The number, without a subject class, and the version. Where nothing says arXiv, only a number with a date is one."""
+    """The number, without a subject class, and the version. Where nothing says arXiv, all parts must be known."""
     match = ARXIV.fullmatch(value.strip())
     if not match:
         return None
-    label, archive, old, new, version = match.groups()
+    label, archive, subject, old, new, version = match.groups()
     number = f"{archive.lower()}/{old}" if old else new
-    if not label and field not in ARXIV_FIELDS and not DATED.fullmatch(number):
+    if not label and field not in ARXIV_FIELDS and not (DATED.fullmatch(number) and (
+            not subject or subject.lower() in SUBJECTS.get(archive.lower(), "").split())):
         return None
     return number, version and version.lower()
 
@@ -275,14 +287,22 @@ def resolve(entry, books):
     return dict(action="describe", work=book["work"])
 
 
+def citation_key(csl):
+    """The key as RKB compares it. SQLite makes text of a number or a boolean, which an old import may have left."""
+    value = csl.get("citation-key")
+    if isinstance(value, (int, float)):
+        value, = sqlite3.connect(":memory:").execute("SELECT CAST(?->>'$' AS TEXT)", (encode(value),)).fetchone()
+    return str(value).lower() if isinstance(value, (str, int, float)) else ""
+
+
 def storable(entry, work, books):
     """Refuse what RKB would refuse when it stores this entry, before any row is stored."""
-    key, title, doi = entry.get("citation-key", "").lower(), title_key(entry["title"]), entry.get("DOI")
+    key, title, doi = citation_key(entry), title_key(entry["title"]), entry.get("DOI")
     for book in books:
         if work and book["work"]["uid"] == work["uid"]:
             continue
         csl, uid = book["csl"], book["work"]["uid"]
-        require(not key or key != str(csl.get("citation-key") or "").lower(), f"work {uid} has this citation key")
+        require(not key or key != citation_key(csl), f"work {uid} has this citation key")
         if title != titles(book)[0] or doi and dict(identifiers({"DOI": csl.get("DOI")})).get("doi", doi) != doi:
             continue
         try:
@@ -354,7 +374,7 @@ def prepare(project, rows, applying=False, existing_only=False):
                 names.add(title_key(entry["title"]))
                 if found["action"] != "reuse":  # which stores nothing
                     storable(entry, found.get("work"), books)
-                    cite = entry.get("citation-key", "").lower()
+                    cite = citation_key(entry)
                     require(not cite or cite not in cited, "duplicate citation key in batch")
                     cited.add(cite)
                 if applying:

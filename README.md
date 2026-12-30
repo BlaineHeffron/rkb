@@ -291,10 +291,10 @@ A claim directly on a work needs its own `locator`.
   `doi`, `arxiv`, `arxiv_id` or `url`. All versions of an arXiv paper are one work, and the version given is kept.
   A source that names another version than a stored one, or none, is refused.
   Optional are `venue`, `type` (a CSL type) and `citation-key`.
-- **arXiv numbers** are `2101.12345`, or `hep-th/9901001` with an archive that existed until 2007, each also with a version. A subject
+- **arXiv numbers** are `2101.12345`, or `hep-th/9901001` with an archive of the time until March 2007, each also with a version. A subject
   class is dropped: `math.GT/0309136` is `math/0309136`. They may follow `arXiv:`, `10.48550/arXiv.` (also as a `doi.org` link)
-  or `https://arxiv.org/abs/` or `/pdf/`. Without one of these, and outside `arxiv` and `arxiv_id`, a number counts only if its year,
-  month and length are possible. Any other `id`, such as `pubmed/1234567`, identifies nothing here.
+  or `https://arxiv.org/abs/` or `/pdf/`. Without one of these, and outside `arxiv` and `arxiv_id`, a number counts only if its subject
+  class is known and its form fits its year and month. Any other `id`, such as `pubmed/1234567`, identifies nothing here.
 - **Matches** are by DOI or arXiv number. The plan is refused if several works match, only the title does, or the title,
   year, authors, URL or an identifier differs from what is stored, also if a stored one would no longer show. An existing
   entry must be equal to the one planned, and must describe the current revision of its work. Nothing is chosen or merged
