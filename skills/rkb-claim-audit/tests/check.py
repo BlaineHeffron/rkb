@@ -76,10 +76,34 @@ def record(kind, title, text, pins=(), **more):
     return dict(kind=kind, title=title, text=text, pins=[dict(rel=r, uid=u, revision=n) for r, u, n in pins], **more)
 
 
-def audits(server, claim, target=None):
+def trace(server, start, most=100, skip=lambda uid, link: False):
+    """What the skill's traversal reads, by UID, and whether it stopped early. skip leaves out links."""
+    seen, layer = {start}, [start]
+    for step in range(4):
+        following = []
+        for uid in layer:
+            kind = server("rkb_show", uid=uid)[0]["kind"]
+            follow = {("out", "basis"), ("out", "quotes"), ("in", "basis"), ("in", "checks"), ("in", "context")}
+            follow |= {("out", "checks")} if kind == "check" else set()
+            follow |= {("out", "context")} if kind in ("check", "note") else set()
+            follow |= {("in", "quotes")} if kind == "work" else set()
+            for link in pages(server, "rkb_links", uid=uid):
+                if link["uid"] in seen or (link["direction"], link["relation"]) not in follow or skip(uid, link):
+                    continue
+                if step == 3 or len(seen) == most:
+                    return seen, True
+                seen.add(link["uid"])
+                following.append(link["uid"])
+        layer = following
+    return seen, False
+
+
+def audits(server, claim, target=None, project="demo"):
     """Earlier audits of this claim, by the rules of the skill. target is the claim record, if there is one."""
-    found = []
-    for hit in pages(server, "rkb_search", project="demo", phrase="Claim: " + claim):
+    found, phrase = [], "Claim: " + claim
+    if len(phrase) > 500:
+        phrase = phrase[:501].rsplit(" ", 1)[0]
+    for hit in pages(server, "rkb_search", project=project, phrase=phrase):
         shown = server("rkb_show", uid=hit["uid"])[0]
         if (shown["kind"] == ("check" if target else "note") and shown["origin"] == "local"
                 and shown["text"].splitlines()[:2] == ["RKB claim audit v1", "Claim: " + claim]
@@ -124,7 +148,13 @@ def walkthrough():
             answers.append(texts)
             if "request_id" in step["arguments"]:
                 uids[step["arguments"]["request_id"]] = json.loads(texts[0])[0]["uid"]
-    (projects, found, up, middle, a, b, earlier) = (json.loads(x[0]) for x in answers[3:10])
+    (projects, found, *shown, up, middle, down, a, b, earlier) = (json.loads(x[0]) for x in answers[3:14])
+    assert [x[0]["uid"] for x in shown] == [uids["seed-1"], uids["seed-2"], uids["seed-3"]]
+    assert [(x["direction"], x["relation"], x["uid"]) for x in down] == [("in", "quotes", uids["seed-2"])]
+    stored = [json.loads(x[0])[0] for x in answers[15:20:2]]  # each write is read back
+    assert [x["uid"] for x in stored] == [uids["ca-demo-1"], uids["ca-demo-2"], uids["ca-demo-3"]]
+    quoted = re.findall(r'"([^"]+)"', stored[2]["text"])
+    assert quoted == [shown[1][0]["text"], stored[1]["text"]]  # all quotations were read with rkb_show
     assert [p["project"] for p in projects] == ["demo"] and len(found) == 3
     assert [(x["direction"], x["relation"], x["uid"]) for x in up] == [("out", "basis", uids["seed-2"])]
     assert {(x["direction"], x["relation"], x["uid"]) for x in middle} == {
@@ -143,18 +173,10 @@ def walkthrough():
     assert {(e["uid"], e["revision"]) for e in audit["body"]["evidence"]} == pins
     assert audits(server, CLAIM, uids["seed-3"]) == [audit["uid"]]
 
-    def reached(skip):
-        """What the links lead to from the claim, by UID, without those that skip refuses."""
-        seen, left = set(), [uids["seed-3"]]
-        while left:
-            if (uid := left.pop()) not in seen:
-                seen.add(uid)
-                left += [x["uid"] for x in pages(server, "rkb_links", uid=uid) if not skip(uid, x)]
-        return seen
-
     # Case 24: work B is reached only through what the check links with context.
-    assert uids["ca-demo-1"] in reached(lambda uid, x: False)
-    assert uids["ca-demo-1"] not in reached(lambda uid, x: uid == audit["uid"] and x["relation"] == "context")
+    assert trace(server, uids["seed-3"]) == (set(uids.values()), False)
+    assert uids["ca-demo-1"] not in trace(
+        server, uids["seed-3"], skip=lambda uid, x: uid == audit["uid"] and x["relation"] == "context")[0]
     server.close()
     return uids
 
@@ -175,6 +197,9 @@ def scope(uids):
     assert {p["project"] for p in server("rkb_projects")} == {"demo", "other"}
     assert not {"rkb_bib", "rkb_export", "rkb_write"} & set(server.tools())
     assert "enum" not in server.tools()["rkb_search"]["project"]
+    # Case 41: without rkb_bib, a work is found by its title, and rkb_show has its DOI.
+    work, = server("rkb_search", project="demo", phrase="Drift of a coated invented sensor", kind="work")
+    assert "10.5555/synthetic.a" in json.dumps(server("rkb_show", uid=work["uid"])[0]["body"])
     # Case 23: this server would open the foreign UID, so only the project's list can show that it does not belong.
     assert server("rkb_show", uid=foreign)[0]["project"] == "other"
     members = {x["uid"] for x in pages(server, "rkb_list", limit=2, project="demo")}
@@ -292,6 +317,65 @@ def storing(uids):
     server.close()
 
 
+def graph():
+    """Cases 33 to 38, in a project of their own."""
+    seed = json.dumps(dict(project="graph", **record("work", "Invented work", "An invented work.")))
+    work = json.loads(cli(STORE, "write", "graph-1", data=seed).stdout)[0]["uid"]
+    server = Server("--project", "graph", "--allow-write", home=STORE)
+    ids = iter(range(1000))
+    add = lambda *args, **more: server("rkb_write", request_id=f"g-{next(ids)}", record=record(*args, **more))[0]["uid"]
+    passage = add("passage", "Main", "It halves.", [("quotes", work, 1)], body={"locator": "p. 1"})
+    claim = add("claim", "Halves", "It halves.", [("basis", passage, 1)])
+    rival = add("passage", "Appendix", "Not at 40 C.", [("quotes", work, 1)], body={"locator": "p. 9"})
+    # Case 33
+    assert trace(server, claim) == ({claim, passage, work, rival}, False)
+    assert rival not in trace(server, claim, skip=lambda uid, x: (x["direction"], x["relation"]) == ("in", "quotes"))[0]
+    # Case 34
+    for target in (claim, passage, work):
+        check = add("check", "Judged", "Judged.", [("checks", target, 1)], body={"outcome": "cannot_assess"})
+        assert target in trace(server, check)[0]
+        assert trace(server, check, skip=lambda uid, x: x["direction"] == "out") == ({check}, False)
+    # Case 35: a chain of four steps, and then more than 100 records around one work.
+    chain = [claim]
+    for i in range(4):
+        chain.append(add("claim", f"Step {i}", f"Step {i}.", [("basis", chain[-1], 1)]))
+    seen, cut = trace(server, chain[-1])
+    assert cut and chain[1] in seen and chain[0] not in seen
+    for i in range(100):
+        add("note", f"Remark {i}", "remark", [("context", work, 1)])
+    seen, cut = trace(server, work)
+    assert cut and len(seen) == 100
+
+    # Case 36: a note that dropped its link, and one whose target has changed.
+    dropped = add("note", "Dropped", "once linked", [("context", rival, 1)])
+    kept = add("note", "Kept", "still linked", [("context", rival, 1)])
+    add("note", "Dropped", "no longer linked", uid=dropped, expected=1)
+    rows = lambda: {(x["uid"], x["revision"], x["own_revision"], x["stale"])
+                    for x in pages(server, "rkb_links", uid=rival) if x["direction"] == "in"}
+    assert rows() == {(dropped, 1, 1, 1), (kept, 1, 1, 0)}
+    assert server("rkb_show", uid=dropped)[0]["revision"] == 2 and server("rkb_links", uid=dropped) == []
+    add("passage", "Appendix", "Not at 45 C.", [("quotes", work, 1)], body={"locator": "p. 9"}, uid=rival, expected=1)
+    assert rows() == {(dropped, 1, 1, 1), (kept, 1, 1, 1)}
+    assert [(x["uid"], x["stale"]) for x in server("rkb_links", uid=kept)] == [(rival, 1)]
+
+    # Case 37: the prefix counts, and two long claims differ only after the part that can be searched.
+    assert server("rkb_search", project="graph", phrase="Claim: " + "a" * 493) == []
+    assert "error" in server.ask("tools/call", {"name": "rkb_search", "arguments": {
+        "project": "graph", "phrase": "Claim: " + "a" * 494}})
+    long = "It halves " + "very " * 110 + "much"
+    first, second = (add("note", "Claim audit", f"RKB claim audit v1\nClaim: {long}{end}") for end in (".", ", but rarely."))
+    assert audits(server, long + ".", project="graph") == [first]
+    assert audits(server, long + ", but rarely.", project="graph") == [second]
+    assert audits(server, long, project="graph") == []
+
+    # Case 38
+    export = lambda offset: json.loads(server.raw("rkb_export", project="graph", format="bibtex", limit=1, offset=offset)[1][1])
+    full, end = export(0), export(1)
+    assert full["entries"] + len(full["skipped"]) == 1 and full["state"] and full["next_offset"] == 1
+    assert (end["entries"], end["skipped"], end["state"], end["next_offset"]) == (0, {}, None, None)
+    server.close()
+
+
 def command():
     """The guide's shell lines, for a library without Git, a mapping or a server."""
     record_file = WORK / "record.json"
@@ -307,13 +391,20 @@ def command():
     assert run(write).stderr == "rkb: request id reused with different data\n"
     wrong = run(read.replace("--project demo", "--project none"))
     assert wrong.returncode == 1 and wrong.stderr.startswith("rkb:")
+    # Case 42. Without the check, flock would leave a file there.
+    env["STORE"] = str(WORK / "absent")
+    for line in (read, write):
+        nothing = run(line)
+        assert (nothing.returncode, nothing.stdout, nothing.stderr) == (1, "", "")
+        assert not (WORK / "absent").exists()
+    env["STORE"] = str(STORE)
     # A wrapper that takes the lock itself works alone. With a second lock it looks like a running queue.
     wrapper = BIN / "library"
     wrapper.write_text('#!/bin/sh\nexec flock -n "$STORE" rkb --store "$STORE" "$@"\n')
     wrapper.chmod(0o700)
-    alone = "library --project demo projects"
+    alone = 'test -d "$STORE" && library --project demo projects'
     assert json.loads(run(alone).stdout)[0]["project"] == "demo"
-    twice = run('flock -n "$STORE" ' + alone)
+    twice = run(alone.replace("library", 'flock -n "$STORE" library'))
     assert (twice.returncode, twice.stdout, twice.stderr) == (1, "", "")
     return lambda: (run(read), run(alone))
 
@@ -383,6 +474,7 @@ with tempfile.TemporaryDirectory() as tmp:
     print("ok: walkthrough")
     scope(ids)
     storing(ids)
+    graph()
     queued(command())
     assert json.loads(cli(STORE, "doctor").stdout)[0]["integrity"] == "ok"
-    print("ok: checked acceptance cases 1 to 13 and 23 to 28")
+    print("ok: checked acceptance cases 1 to 13, 23 to 28, 33 to 38, 41 and 42")

@@ -90,13 +90,13 @@ path:
 test -d "$STORE" && flock -n "$STORE" rkb --store "$STORE" --project demo search demo "drift" - 50 0
 ```
 
-**Queued.** If that prints nothing and exits with 1, a queue or maintenance has the store. An RKB error also exits
+**Queued.** If the directory exists, but that prints nothing and exits with 1, a queue or maintenance has the store. An RKB error also exits
 with 1, but prints a line that begins with `rkb:`. Do not run the command without `flock`, and do not stop the queue.
 Use a session whose `rkb-mcp` has the `--socket` of that queue, or report the library as not searched.
 
 **With a wrapper,** the lock must be real too. Either you know the store and put the wrapper in place of `rkb --store
 "$STORE"` above, or the wrapper's own text shows that it runs `rkb` under `flock -n` on that store. Then leave out
-your `flock`: with both, it looks as if a queue were running. If neither is so, do not read or write through it, and
+your `flock`, but keep `test -d`: with both locks, it looks as if a queue were running. If neither is so, do not read or write through it, and
 report the library as not searched. That somebody says the queue is stopped is not enough: it can start at any moment.
 
 | Audit step | Command after `--project SLUG` |
@@ -110,24 +110,27 @@ report the library as not searched. That somebody says the queue is stopped is n
 Always give `--project`: without it, other projects are readable. A limit may be up to 200. Older revisions let you
 read the exact wording that a stale link pinned.
 
-**Storing** through the command is possible for passages, notes and checks, with the same plan and approval, while the
-queue is stopped. Save the record in a file, without `project`, and send the same file again to retry. Input is
+**Storing** through the command is only for a session without RKB tools, if the user explicitly authorized writing
+with it. It is never a way around a read-only or refused server. It is possible for passages, notes and checks, with
+the same plan and approval, while the queue is stopped. The directory check and the lock are needed here too, also
+with a wrapper. Save the record in a file, without `project`, and send the same file again to retry. Input is
 compared byte for byte:
 
 ```sh
-flock -n "$STORE" rkb --store "$STORE" --project demo --allow-write write ca-7f3k-1 < record.json
+test -d "$STORE" && flock -n "$STORE" rkb --store "$STORE" --project demo --allow-write write ca-7f3k-1 < record.json
 ```
 
 Do not retry through `rkb-mcp` what was sent this way, or the reverse, and never leave out `--project`: that is a
-different set of request IDs. The command has no simple way to add a work, so list a missing one by its DOI in
-`body.evidence`.
+different set of request IDs. The command has no simple way to add a work, so list a missing one in
+`body.evidence`, by its DOI or, without one, as `source`.
 
 ## If something is missing
 
 | Situation | The audit still gives | It must say |
 | --- | --- | --- |
 | No RKB | Verdict from Paper Search, confidence `low` | RKB was not searched, nothing was stored |
-| RKB read-only | Full verdict, and the plan as text if the user asked to store | Not stored, and why |
+| RKB read-only | Full verdict, and the plan as text if the user asked to store | Not stored, and why. No command is used instead |
+| No `rkb_bib` (server open to every project) | Full verdict, works found by title | No lookup by DOI, so a work may have been missed |
 | RKB fails in the middle | Verdict from what was read | Which searches failed; not "no records" |
 | No public search | Verdict from RKB and local papers, confidence `low` | Contrary public evidence was not sought |
 | No local search | Full verdict | Own papers outside RKB were not searched |

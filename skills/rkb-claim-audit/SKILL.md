@@ -42,8 +42,10 @@ Then record the state of each channel. It goes into the report:
 - **failed**: `Local query failed.` or another error. The queue may be stopped or hold the project; the answer does
   not show which. Try once more, then go on without it. A failed search is never "no evidence found".
 
-Without `rkb_write` the audit is read-only, unless the user asks to store through [a
-command](references/guide.md#a-library-with-only-a-command). That limits storing, not the verdict.
+If the session has RKB tools but no `rkb_write`, the audit is read-only, even if the user asks to store it and a
+command is at hand. Say that storing needs a session with write tools, and do not switch to a command. Only a session
+without RKB tools may store through [a command](references/guide.md#a-library-with-only-a-command), if the user
+explicitly authorized writing with it. This limits storing, not the verdict.
 
 ## 2. State the claim
 
@@ -60,16 +62,23 @@ three to six short search phrases, among them ones that a paper with the *opposi
    `question` if the project is small.
 2. **Read.** Call `rkb_show` for each candidate. A snippet is not a quotation.
 3. **Follow the graph.** From each relevant record call `rkb_links`, page it in the same way, and visit each UID once.
-   Follow `basis` and `quotes` outward to works, and incoming `basis`, `checks` and `context` to find disagreement.
-   From checks and notes, follow `context` outward too: contrary evidence may hang on an earlier audit alone. Stop
-   after three steps or 100 records, and report it if you stopped early.
+   - **Outward,** follow `basis` and `quotes` to works, and `checks` from a check to the claim, passage or work that it
+     judges. From checks and notes follow `context` too: contrary evidence may hang on an earlier audit alone.
+   - **Inward,** follow `basis`, `checks` and `context` to find disagreement, and at a work also `quotes`: another
+     passage of the same work may disagree, although no claim rests on it.
+
+   Stop after three steps or 100 records, and report it if you stopped early.
 4. **Check revisions.** `stale: 1` means that one end has a newer revision. Compare `revision` with `rkb_show` of the
    other record and `own_revision` with that of this one to see which. Read the current text and decide whether it
    still supports the link. `rkb_show` has no older revisions, so if the pinned wording matters, read it with [the
    command](references/guide.md#a-library-with-only-a-command) if that is how you read this library, or else say that
    it could not be read. Never call a stale link refuted, or repair it silently. It is *resolved* once you have read
-   the current text and said what it still supports. A record can appear twice in `rkb_links`, because older revisions
-   of it keep their links: the stale row is then only history.
+   the current text and said what it still supports.
+
+   Older revisions of a record keep their links, so it can appear several times among the incoming rows. Beside a row
+   with `stale: 0`, the stale ones are only history. But all of them may be stale: do not assume that a current link
+   exists. If `revision` is old, look in the outgoing links of the other record whether it still has the link. If
+   `own_revision` is old, the text here has changed since.
 5. **Provenance.** For each item keep UID, revision, `origin`, locator, and work. An `origin` other than `local` is an
    import that nobody may have checked. A claim is only as good as the passages under it; several records that lead to
    one work, or claims that rest on each other, are one source.
@@ -78,7 +87,8 @@ three to six short search phrases, among them ones that a paper with the *opposi
 
 1. Look up each DOI with `rkb_bib` and `find` set to the DOI alone. That finds only works with this DOI. Compare
    title, authors and year with other sources and report conflicts. Metadata identifies a work; it says nothing about
-   the claim.
+   the claim. A server that is open to every project has no `rkb_bib`: search for the title with `rkb_search` and
+   `kind` `work`, compare the DOI in `rkb_show`, and report that there was no lookup by DOI.
 2. Search the user's own papers with Paper Search `search_local` and the public literature with `search_papers`. They
    are separate channels, and neither is RKB. **A public search sends your phrases to outside services:** use general
    terms, and ask before you send wording that is unpublished or private.
@@ -141,8 +151,8 @@ Permission to write is not a request to write, and a launcher may show no prompt
 each record to add or revise, and its text. Write only after the user approves that plan. A general request to audit
 is not approval.
 
-**Look for an earlier audit first.** Search for `Claim: ` and the claim (at most 500 characters; cut a longer one at a
-word), read every page, and open each result. **If any of these reads is missing, denied or failed, write nothing**,
+**Look for an earlier audit first.** Search for `Claim: ` and the claim, read every page, and open each result. The
+phrase may have 500 characters, and `Claim: ` counts: cut a longer one at a word, and compare the whole line below. **If any of these reads is missing, denied or failed, write nothing**,
 not even a work: you cannot know whether the audit exists. A record is an earlier audit of this claim only if all of
 this holds:
 
@@ -182,8 +192,9 @@ and compare.
 
 The text begins with these two lines, followed by items 1 to 5 of the report. It may be shorter than the answer, but
 keeps each quotation with its locator. Pins cannot hold the class, so `body.evidence` does. A source that is not in
-RKB is listed there with `doi` in place of `uid` and `revision`, and has no pin. See [the
-example](references/walkthrough.md#store-the-audit).
+RKB is listed there with `doi` in place of `uid` and `revision`, and has no pin. If it has no DOI, give `source`
+instead: title, authors, year, the tool that found it, and the URL or identifier that this tool returned. Leave out
+what is unknown, and never make up a DOI, UID or pin. See [the example](references/walkthrough.md#store-the-audit).
 
 ```text
 RKB claim audit v1
@@ -208,6 +219,7 @@ and decide by reading. RKB has no delete, so a partly stored plan stays: list wh
 ## 8. Export, if asked
 
 `rkb_export` gives works as `csl-json` or `bibtex`, and writes nothing. Take the audit's works one at a time with
-`find` set to the UID, or all pages without `find`. Follow `next_offset`, and use the parts together only if all have
-the same `state`. Report `skipped`, `missing` and `unusable_keys`. It exports the bibliography, not the audit: the
+`find` set to the UID, or all pages without `find`. Follow `next_offset`, and use the parts together only if all that
+have works, skipped ones too, have the same `state`. The last page may be empty, with `state` `null`: that is the end,
+not a change. Report `skipped`, `missing` and `unusable_keys`. It exports the bibliography, not the audit: the
 report itself is the export of that.

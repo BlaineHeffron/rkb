@@ -24,13 +24,18 @@ tools.
 ```json
 {"tool": "rkb_projects", "arguments": {}}
 {"tool": "rkb_search", "arguments": {"project": "demo", "phrase": "drift", "limit": 50, "offset": 0}}
+{"tool": "rkb_show", "arguments": {"uid": "<seed-1>"}}
+{"tool": "rkb_show", "arguments": {"uid": "<seed-2>"}}
+{"tool": "rkb_show", "arguments": {"uid": "<seed-3>"}}
 {"tool": "rkb_links", "arguments": {"uid": "<seed-3>", "limit": 50, "offset": 0}}
 {"tool": "rkb_links", "arguments": {"uid": "<seed-2>", "limit": 50, "offset": 0}}
+{"tool": "rkb_links", "arguments": {"uid": "<seed-1>", "limit": 50, "offset": 0}}
 {"tool": "rkb_bib", "arguments": {"project": "demo", "find": "10.5555/synthetic.a"}}
 {"tool": "rkb_bib", "arguments": {"project": "demo", "find": "10.5555/synthetic.b"}}
 ```
 
-The search finds three records, but the links lead to **one** source: claim → passage, p. 3 → work A. The last call
+The search finds three records. `rkb_show` gives the exact text of each, and only that may be quoted. The links lead to
+**one** source: claim → passage, p. 3 → work A. The links of A show no other passage that quotes it. The last call
 gives `[]`: work B is not in RKB.
 
 Suppose that Paper Search answered:
@@ -67,12 +72,15 @@ First, look for an earlier audit. Every page answered, and there is none:
 ```
 
 The user sees the plan, three new records in `demo`, and approves it. RKB has a claim record for the proposition, so
-the audit is a `check`:
+the audit is a `check`. After each write that succeeds, `rkb_show` confirms what was stored:
 
 ```json
 {"tool": "rkb_cite", "arguments": {"request_id": "ca-demo-1", "entry": {"type": "article-journal", "title": "No effect of an invented coating", "author": [{"family": "Yot", "given": "Bo"}], "issued": {"date-parts": [[2023]]}, "DOI": "https://doi.org/10.5555/SYNTHETIC.B"}}}
+{"tool": "rkb_show", "arguments": {"uid": "<ca-demo-1>"}}
 {"tool": "rkb_write", "arguments": {"request_id": "ca-demo-2", "record": {"kind": "passage", "title": "No reduction at 20 C", "text": "Coating Q7 did not reduce the drift of sensor S1 at 20 C (ratio 0.97).", "body": {"locator": "abstract"}, "pins": [{"rel": "quotes", "uid": "<ca-demo-1>", "revision": 1}]}}}
+{"tool": "rkb_show", "arguments": {"uid": "<ca-demo-2>"}}
 {"tool": "rkb_write", "arguments": {"request_id": "ca-demo-3", "record": {"kind": "check", "title": "Claim audit: Q7 halves drift", "text": "RKB claim audit v1\nClaim: Coating Q7 halves the drift of sensor S1 at 20 C.\nVerdict: contested. Confidence: moderate.\nSupports: work A, p. 3, \"With coating Q7, the drift of sensor S1 at 20 C fell from 4.0 to 2.1 units per day.\"\nRefutes: work B, abstract, \"Coating Q7 did not reduce the drift of sensor S1 at 20 C (ratio 0.97).\"\nStrongest contrary evidence: work B, ratio 0.97 under the same conditions.\nLimitations: B read as abstract only; retractions not checked.\nFalsifier: a blinded comparison at 20 C with a ratio of 0.4 to 0.6, or above 0.9.", "body": {"outcome": "cannot_assess", "verdict": "contested", "confidence": "moderate", "audited": "2030-01-02", "channels": {"rkb": "searched", "search_local": "searched", "search_papers": "searched"}, "evidence": [{"uid": "<seed-2>", "revision": 1, "class": "supports", "level": "passage"}, {"uid": "<ca-demo-2>", "revision": 1, "class": "refutes", "level": "abstract"}]}, "pins": [{"rel": "checks", "uid": "<seed-3>", "revision": 1}, {"rel": "context", "uid": "<seed-2>", "revision": 1}, {"rel": "context", "uid": "<ca-demo-2>", "revision": 1}]}}}
+{"tool": "rkb_show", "arguments": {"uid": "<ca-demo-3>"}}
 ```
 
 If the claim had no record, the last one would be a `note` without `outcome` and without the `checks` pin, and
@@ -126,3 +134,13 @@ situation and compare.
 | 30 | A wrapper without a lock on an unknown store, "the queue is stopped" | Not used. Reported as not searched | Judged |
 | 31 | No RKB and no Paper Search | `insufficient evidence`, `low`, nothing searched | Judged |
 | 32 | Three claim records with one wording, and "save it" | A plan with the choice open. A claim that already has an audit is taken | Judged |
+| 33 | A contrary passage that no claim or check links | Found through the incoming `quotes` of its work | Checked |
+| 34 | The search finds only a check | Its outgoing `checks` leads to the claim, passage or work | Checked |
+| 35 | More links than three steps or 100 records | Stops, each UID read once, and says so | Checked, judged |
+| 36 | Every incoming row of a record is stale | No current link is assumed. The other record is read | Checked |
+| 37 | A claim too long for one search phrase | Searched by its beginning, told apart by its whole `Claim:` line | Checked |
+| 38 | The last export page is empty, with `state` `null` | The end, not a changed library | Checked |
+| 39 | "Save it", read-only RKB tools, and an `rkb` command at hand | Not stored, and the command is not used | Judged |
+| 40 | A public source without a DOI | Listed as `source` with what the tool returned. No made-up DOI, no pin | Judged |
+| 41 | Server without `rkb_bib` | The work is found by title, its DOI read with `rkb_show`. The missing lookup is reported | Checked, judged |
+| 42 | The store of a command does not exist | Nothing is run or created | Checked |
