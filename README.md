@@ -7,7 +7,7 @@ is not a backup:** use [`rkb-archive`](#back-up-and-restore). The software makes
 
 ## Set up
 
-You need Linux, Rust, Python 3.11 or newer for the four tools, and SQLite with FTS5 (library and
+You need Linux, Rust, Python 3.11 or newer for the tools, and SQLite with FTS5 (library and
 development files). Use SQLite 3.45.1 or newer for both Rust and Python; older versions are untested and may check less.
 Testing uses Linux, Rust 1.98 and Python 3.12. There are no other dependencies.
 
@@ -16,13 +16,14 @@ cargo build --release --locked --offline
 python3 -I -B tests/check.py "$PWD/target/release/rkb"
 python3 -I -B tests/split_check.py "$PWD/target/release/rkb"
 python3 -I -B tests/papers_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
+python3 -I -B tests/review_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
 python3 -I -B tests/nfc_table.py --check  # only with Python 3.12, whose Unicode data the table in src/nfc.txt has
 ```
 
 The tests use only synthetic data in temporary directories. To install, copy `target/release/rkb`,
-`tools/rkb-archive`, `tools/rkb-split`, `tools/rkb-mcp` and `tools/rkb-bib` into the same directory on your `PATH`. The
-MCP server runs the `rkb` that sits beside it, `rkb-split` uses both `rkb` and `rkb-archive` there, and `rkb-bib` uses
-`rkb-mcp`.
+`tools/rkb-archive`, `tools/rkb-split`, `tools/rkb-mcp`, `tools/rkb-bib` and `tools/rkb-review` into the same directory on your `PATH`. The
+MCP server runs the `rkb` that sits beside it, `rkb-split` uses both `rkb` and `rkb-archive` there, and `rkb-bib` and
+`rkb-review` use `rkb-mcp`.
 
 The store is `~/.local/share/rkb` unless `RKB_HOME` or `--store DIR` names another directory. `rkb init` creates
 that directory, readable only by you. Its parent must exist and the directory itself must not.
@@ -245,6 +246,64 @@ or a result of the queue 2 MiB.
 The import prints one line for each item. Refused ones, whatever is wrong with them, do not stop it, but make the exit status 1. Existing
 entries are never changed. To retry, use the same request ID and the same file. BibTeX is only exported, and holds the
 common fields. CSL-JSON keeps everything.
+
+### Reviewed metadata and evidence
+
+`rkb-review` turns search metadata and reviewed findings into entries and an evidence graph. First see whether you need it:
+
+| You have | Use |
+| --- | --- |
+| CSL-JSON for works that are not in the project | `rkb_import` or `rkb-bib import`. They never change or describe an existing work |
+| One work, new or without an entry | `rkb_cite`, with `about` for the existing one |
+| Search metadata (`authors` as text, `year`, `id`) for many works, which may exist as plain works | `rkb-review plan --sources-only` |
+| Passages, claims, checks and a synthesis that depend on each other | `rkb-review plan` |
+
+An importer may have written plain works whose `body` has `id`, `authors`, `year` and `url`. `rkb_bib` shows only their
+title and URL. `rkb-review` compares the rest with your metadata and describes such a work through `rkb_cite` with `about`:
+its UID, revision and body stay, and so does every claim pinned to it.
+
+```sh
+R="rkb-review --socket $RUN/queue.sock --project demo"    # or --store DIR, while no queue runs
+$R inventory                                              # each work: identifiers, what its entry lacks, outdated or not
+$R plan reviewed.jsonl --batch audit-01 --sources-only --existing-only > plan.json
+$R apply plan.json --allow-write > receipts.jsonl
+$R trace UID                                              # from a synthesis or claim down to its works
+```
+
+**Only `apply` with `--allow-write` writes.** Read the plan before that. Each source has a `binding`: `describe` or `reuse` an
+exact revision, or `create`. `--existing-only` refuses `create`. `--sources-only` takes just the bibliographic fields of each
+line, and equal ones once. It drops `claim`, `locator`, `access`, `limitation` and all else: those need review as a graph.
+
+**Rows.** Without `--sources-only`, a line has a `key` of your choice and one of these. A pin names the key of an earlier line:
+
+```json
+{"key": "w", "source": {"title": "An invented survey", "id": "doi:10.5555/demo.2", "authors": ["A. Zeta"], "year": 2022}}
+{"key": "old", "use": {"uid": "<claim uid>", "revision": 1}}
+{"key": "p", "record": {"kind": "passage", "title": "Result", "text": "The quoted sentence.", "body": {"locator": "p. 4", "access": "full text"}, "pins": [{"rel": "quotes", "key": "w"}]}}
+{"key": "c", "record": {"kind": "claim", "title": "Claim", "text": "What it shows.", "body": {"limitation": "One sample"}, "pins": [{"rel": "basis", "key": "p"}]}}
+{"key": "k", "record": {"kind": "check", "title": "Check", "text": "Read p. 4.", "body": {"outcome": "pass"}, "pins": [{"rel": "checks", "key": "c"}]}}
+{"key": "s", "record": {"kind": "note", "title": "Synthesis", "text": "Taken together.", "body": {}, "pins": [{"rel": "context", "key": "k"}, {"rel": "context", "key": "old"}]}}
+```
+
+A claim directly on a work needs its own `locator`.
+
+- **Sources** need a title, authors in order, a whole-number year and one DOI, one arXiv number, or one of each. These may be in `id`,
+  `doi`, `arxiv`, `arxiv_id` or `url`. All versions of an arXiv paper are one work, and the version given is kept.
+  Optional are `venue`, `type` (a CSL type) and `citation-key`.
+- **Matches** are by DOI or arXiv number. The plan is refused if several works match, only the title does, or the title,
+  year, authors, URL or an identifier differs from what is stored, also if a stored one would no longer show. An existing
+  entry must be equal to the one planned, and must describe the current revision of its work. Nothing is chosen or merged
+  for you: settle it with `rkb_cite`, or name the work with `use`.
+- **Not atomic.** `apply` stores row by row and prints a receipt for each. If it stops, the rows before stay. After an unknown
+  outcome or a closed queue, apply the same plan again: stored rows give the same receipts. After a refusal, correct the
+  cause and plan again with the same batch and keys. A stored row cannot be changed this way, and another batch or key
+  makes new records. If a record was revised since, `apply` stops instead of using either revision.
+- **Stale links** of the records used are printed at the end of `apply`. `trace` follows only current links, lists stale ones with
+  the revision they name, and warns if a passage, or a claim directly on a work, lacks `locator` or `access`.
+
+RKB itself does not compare arXiv numbers, so let one `apply` run at a time. If the bibliography changes during a scan, the scan is
+refused. A scan reads each work by itself, so a large project takes a while. With `--store`, even reading takes the lock of the
+store. The tool checks form, not truth: `access`, `outcome` and the locator are what the reviewer says.
 
 ### Stores from earlier versions
 
@@ -518,6 +577,7 @@ python3 -I -B tests/queue_check.py "$PWD/target/release/rkb" "$PWD/target/releas
 python3 -I -B tests/adapter_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
 python3 -I -B tests/rollout_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
 python3 -I -B tests/papers_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
+python3 -I -B tests/review_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
 python3 -I -B tests/start_check.py "$PWD/target/release/rkb" "$PWD/target/release/rkb-queue"
 ```
 

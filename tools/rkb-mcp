@@ -792,41 +792,42 @@ def request(method, params):
         return said("Local query failed.", True)
 
 
-args = sys.argv[1:]
-usage = "rkb-mcp: expected no arguments or --project SLUG [--allow-write]"
-if args[:1] == ["--socket"]:
-    usage = "rkb-mcp: expected --socket PATH --project SLUG [--allow-write], with an absolute PATH"
-    if len(args) < 4 or not os.path.isabs(args[1]):
-        sys.exit(usage)
-    ENDPOINT, args = args[1], args[2:]
-if args:
-    if len(args) < 2 or args[0] != "--project" or args[2:] not in ([], ["--allow-write"]):
-        sys.exit(usage)
-    try:
-        restrict(args[1], len(args) == 3)
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
-        sys.exit("rkb-mcp: project scope unavailable")
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    usage = "rkb-mcp: expected no arguments or --project SLUG [--allow-write]"
+    if args[:1] == ["--socket"]:
+        usage = "rkb-mcp: expected --socket PATH --project SLUG [--allow-write], with an absolute PATH"
+        if len(args) < 4 or not os.path.isabs(args[1]):
+            sys.exit(usage)
+        ENDPOINT, args = args[1], args[2:]
+    if args:
+        if len(args) < 2 or args[0] != "--project" or args[2:] not in ([], ["--allow-write"]):
+            sys.exit(usage)
+        try:
+            restrict(args[1], len(args) == 3)
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+            sys.exit("rkb-mcp: project scope unavailable")
 
-for line in lines() if WRITABLE or ENDPOINT else sys.stdin.buffer:
-    reply = {"jsonrpc": "2.0", "id": None}
-    try:
-        data = json.loads(line.decode(), object_pairs_hook=unique if WRITABLE else None)
-        if not isinstance(data, dict) or data.get("jsonrpc") != "2.0":
-            raise ValueError
-        if "id" not in data:
-            continue
-        if WRITABLE:
-            if type(data["id"]) not in (str, int):
+    for line in lines() if WRITABLE or ENDPOINT else sys.stdin.buffer:
+        reply = {"jsonrpc": "2.0", "id": None}
+        try:
+            data = json.loads(line.decode(), object_pairs_hook=unique if WRITABLE else None)
+            if not isinstance(data, dict) or data.get("jsonrpc") != "2.0":
                 raise ValueError
-            str(data["id"]).encode()  # a lone surrogate is a ValueError, as is NaN below
-        reply["id"] = data["id"]
-        if WRITABLE:
-            json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
-            if set(data).difference(("jsonrpc", "id", "method", "params")):
-                raise ValueError
-        reply["result"] = request(data["method"], data.get("params", {}))
-    except NotImplementedError:
-        reply["error"] = {"code": -32601, "message": "Unknown method"}
-    except (KeyError, TypeError, ValueError, RecursionError):
-        reply["error"] = {"code": -32602, "message": "Invalid request or arguments"}
-    print(json.dumps(reply), flush=True)
+            if "id" not in data:
+                continue
+            if WRITABLE:
+                if type(data["id"]) not in (str, int):
+                    raise ValueError
+                str(data["id"]).encode()  # a lone surrogate is a ValueError, as is NaN below
+            reply["id"] = data["id"]
+            if WRITABLE:
+                json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
+                if set(data).difference(("jsonrpc", "id", "method", "params")):
+                    raise ValueError
+            reply["result"] = request(data["method"], data.get("params", {}))
+        except NotImplementedError:
+            reply["error"] = {"code": -32601, "message": "Unknown method"}
+        except (KeyError, TypeError, ValueError, RecursionError):
+            reply["error"] = {"code": -32602, "message": "Invalid request or arguments"}
+        print(json.dumps(reply), flush=True)
