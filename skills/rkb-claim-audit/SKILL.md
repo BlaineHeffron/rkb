@@ -18,10 +18,19 @@ result.
 
 | What the session has | Do |
 | --- | --- |
-| `rkb_projects` and `rkb_bib` | The server is limited to one project. Call `rkb_projects` and use that slug. |
-| `rkb_projects` without `rkb_bib` | The server shows every project, read-only. Use the project the user named, or ask. Never mix projects. |
+| RKB tools whose `project` parameter allows exactly one value (`enum`) | The server is limited to that project. Confirm it with `rkb_projects`. |
+| RKB tools without that limit | Treat the server as open to every project, even if it lists only one. Follow the rules below. |
 | No RKB tools, but the user named an RKB command or wrapper for a library | Read through it as in [the guide](references/guide.md#a-library-with-only-a-command). |
 | None of these | Go on with Paper Search alone and say so, or offer the user [a way to get RKB](references/guide.md#which-case-is-it). |
+
+**Compare the project before any other read.** If the user or the task names a project, it must be exactly the one
+that the server has. If it differs, is not listed, or several are possible and none was named, stop using RKB: ask, or
+go on with Paper Search and report RKB as not searched. Never use a similar name, or whatever project the server has,
+instead.
+
+**On a server without the limit,** `rkb_show` and `rkb_links` take any UID of any project. Give them only UIDs that
+you found in this project, by `rkb_search`, `rkb_list` or links from such a record. If the user gives a UID, first
+page through `rkb_list` of the project until it is there. If it is not, do not open it.
 
 Do not set up a project, edit a project map or start a service as part of an audit. Do not search the disk for stores.
 
@@ -52,13 +61,15 @@ three to six short search phrases, among them ones that a paper with the *opposi
 2. **Read.** Call `rkb_show` for each candidate. A snippet is not a quotation.
 3. **Follow the graph.** From each relevant record call `rkb_links`, page it in the same way, and visit each UID once.
    Follow `basis` and `quotes` outward to works, and incoming `basis`, `checks` and `context` to find disagreement.
-   Stop after three steps or 100 records, and report it if you stopped early.
+   From checks and notes, follow `context` outward too: contrary evidence may hang on an earlier audit alone. Stop
+   after three steps or 100 records, and report it if you stopped early.
 4. **Check revisions.** `stale: 1` means that one end has a newer revision. Compare `revision` with `rkb_show` of the
    other record and `own_revision` with that of this one to see which. Read the current text and decide whether it
-   still supports the link. `rkb_show` has no older revisions, so if the pinned wording matters, say that it could not
-   be read here. Never call a stale link refuted, or repair it silently. It is *resolved* once you have read the
-   current text and said what it still supports. A record can appear twice in `rkb_links`, because older revisions of
-   it keep their links: the stale row is then only history.
+   still supports the link. `rkb_show` has no older revisions, so if the pinned wording matters, read it with [the
+   command](references/guide.md#a-library-with-only-a-command) if that is how you read this library, or else say that
+   it could not be read. Never call a stale link refuted, or repair it silently. It is *resolved* once you have read
+   the current text and said what it still supports. A record can appear twice in `rkb_links`, because older revisions
+   of it keep their links: the stale row is then only history.
 5. **Provenance.** For each item keep UID, revision, `origin`, locator, and work. An `origin` other than `local` is an
    import that nobody may have checked. A claim is only as good as the passages under it; several records that lead to
    one work, or claims that rest on each other, are one source.
@@ -99,15 +110,17 @@ Then choose, from independent sources that are not `background` or `metadata`:
 
 - **supported** or **refuted**: they agree, and nothing of similar quality disagrees.
 - **contested**: sources of similar quality disagree.
-- **insufficient evidence**: nothing usable, or too little to choose.
+- **insufficient evidence**: no usable source, or only `mixed` ones that do not settle it.
+
+One source that tests the claim directly is enough for supported or refuted, with `low` confidence.
 
 Quality is similar unless one source is clearly weaker in design, sample or uncertainty, for a reason that you can
 quote. If in doubt, it is similar. A different level of reading is not a difference in quality.
 
 **Confidence** is `high` only with two or more independent sources at `passage` level, a contrary search that worked
-in RKB and public papers, and no unresolved stale link between the claim and them. It is `low` if the verdict rests on
-one source, on abstracts alone, or if RKB or the public search was not searched. Otherwise it is `moderate`. Say what
-decided it.
+in RKB and public papers, and no unresolved stale link between the claim and them. It is `low` if there is no usable
+source, if the verdict rests on one source or on abstracts alone, or if RKB or the public search was not searched.
+Otherwise it is `moderate`. Say what decided it.
 
 ## 6. Report
 
@@ -128,23 +141,48 @@ Permission to write is not a request to write, and a launcher may show no prompt
 each record to add or revise, and its text. Write only after the user approves that plan. A general request to audit
 is not approval.
 
-**Look for an earlier audit.** Search for `Claim: ` and the claim (at most 500 characters; cut a longer one at a
-word). Open each result and compare its whole `Claim:` line, because a phrase also matches longer claims and ignores
-punctuation. If one is the same, revise it, or write nothing if nothing changed. If several are, show them and ask.
+**Look for an earlier audit first.** Search for `Claim: ` and the claim (at most 500 characters; cut a longer one at a
+word), read every page, and open each result. **If any of these reads is missing, denied or failed, write nothing**,
+not even a work: you cannot know whether the audit exists. A record is an earlier audit of this claim only if all of
+this holds:
+
+- Its kind is `check` or `note`, and its `origin` is `local`.
+- Its first line is exactly `RKB claim audit v1`, and its second is exactly `Claim: ` and this claim.
+- If it is a `check`, its outgoing `checks` link in `rkb_links` leads to the claim record that you are auditing. If
+  several claim records make the same statement and the user named none, look for a check of each. If exactly one has
+  an audit, that claim is the one.
+
+| Found | Plan |
+| --- | --- |
+| None | A new record |
+| One of the kind you need (step 3 below) | A revision, or nothing if nothing changed |
+| Only a `note`, but there is a claim record | A new `check` with a `context` pin to the note. RKB cannot change a record's kind. The note stays as it is, and later audits revise the check |
+| Several of the kind you need | None. Show them and ask |
+
+**A revision** has the `uid`, `expected` with the revision you just read, and a new request ID. It replaces
+everything, so write `title`, `text`, `body` and `pins` anew and complete. Verdict, outcome, confidence and evidence
+must say the same in `text` and `body`, and each `uid` and `revision` in `body.evidence` must be a pin. Read it back
+and compare.
 
 **Write in this order,** each with pins to the revisions you have just read:
 
-1. A work that is not there: `rkb_cite`. `DUPLICATE` names the work to use instead. Do not add it under another title.
+1. A work that is not there: `rkb_cite`. `DUPLICATE` means that a DOI, citation key or title collides, not that it is
+   the same work. Never pin the UID it names before you have read that work with `rkb_bib` and compared DOI, title,
+   authors and year. The same work: use it. Another work with the same citation key: plan the entry with another key
+   or none. Another work with the same title: plan it with `distinct_from`. Uncertain: ask. A changed plan needs
+   approval again, and a new ID.
 2. A quoted passage that is not there: `rkb_write`, kind `passage`, one `quotes` pin, and `body.locator`. For an
    abstract, that is `abstract`.
 3. The audit, as **one** record. If RKB has a claim record for the same proposition it is a `check`, with one `checks`
    pin to the claim and `body.outcome`: `pass` for supported, `fail` for refuted, `cannot_assess` for the other two.
-   If several claim records say the same, ask which one to check, and link the others with `context`. Without a claim
-   record it is a `note`. Do not make a claim record just to check it: a claim needs a `basis`, and contrary evidence
-   is none. Link all evidence with `context`.
+   If several claim records say the same and the lookup did not settle which, show the plan with that choice open. An
+   approval that names one is enough. Link the others with `context`. Without a claim record it is a `note`. Do not
+   make a claim record just to check it: a claim needs a `basis`, and contrary evidence is none. Link all evidence
+   with `context`.
 
-The text begins with these two lines, followed by the report. Pins cannot hold the class, so `body.evidence` does. A
-source that is not in RKB is listed there with `doi` in place of `uid` and `revision`, and has no pin. See [the
+The text begins with these two lines, followed by items 1 to 5 of the report. It may be shorter than the answer, but
+keeps each quotation with its locator. Pins cannot hold the class, so `body.evidence` does. A source that is not in
+RKB is listed there with `doi` in place of `uid` and `revision`, and has no pin. See [the
 example](references/walkthrough.md#store-the-audit).
 
 ```text

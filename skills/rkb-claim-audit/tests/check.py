@@ -76,6 +76,19 @@ def record(kind, title, text, pins=(), **more):
     return dict(kind=kind, title=title, text=text, pins=[dict(rel=r, uid=u, revision=n) for r, u, n in pins], **more)
 
 
+def audits(server, claim, target=None):
+    """Earlier audits of this claim, by the rules of the skill. target is the claim record, if there is one."""
+    found = []
+    for hit in pages(server, "rkb_search", project="demo", phrase="Claim: " + claim):
+        shown = server("rkb_show", uid=hit["uid"])[0]
+        if (shown["kind"] == ("check" if target else "note") and shown["origin"] == "local"
+                and shown["text"].splitlines()[:2] == ["RKB claim audit v1", "Claim: " + claim]
+                and (not target or target in [x["uid"] for x in pages(server, "rkb_links", uid=hit["uid"])
+                                              if (x["direction"], x["relation"]) == ("out", "checks")])):
+            found.append(hit["uid"])
+    return found
+
+
 def documents():
     text = "\n".join(DOCS.values())
     server = Server("--project", "demo", "--allow-write", home=STORE)
@@ -128,8 +141,20 @@ def walkthrough():
     assert audit["text"].splitlines()[:2] == ["RKB claim audit v1", "Claim: " + CLAIM]
     pins = {(x["uid"], x["revision"]) for x in pages(server, "rkb_links", uid=audit["uid"]) if x["relation"] == "context"}
     assert {(e["uid"], e["revision"]) for e in audit["body"]["evidence"]} == pins
-    hits = server("rkb_search", project="demo", phrase="Claim: " + CLAIM)
-    assert [x["uid"] for x in hits] == [audit["uid"]]
+    assert audits(server, CLAIM, uids["seed-3"]) == [audit["uid"]]
+
+    def reached(skip):
+        """What the links lead to from the claim, by UID, without those that skip refuses."""
+        seen, left = set(), [uids["seed-3"]]
+        while left:
+            if (uid := left.pop()) not in seen:
+                seen.add(uid)
+                left += [x["uid"] for x in pages(server, "rkb_links", uid=uid) if not skip(uid, x)]
+        return seen
+
+    # Case 24: work B is reached only through what the check links with context.
+    assert uids["ca-demo-1"] in reached(lambda uid, x: False)
+    assert uids["ca-demo-1"] not in reached(lambda uid, x: uid == audit["uid"] and x["relation"] == "context")
     server.close()
     return uids
 
@@ -140,6 +165,7 @@ def scope(uids):
     server = Server("--project", "demo", home=STORE)  # cases 1 and 3
     assert set(server.tools()) == {"rkb_projects", "rkb_search", "rkb_list", "rkb_show", "rkb_links", "rkb_bib",
                                    "rkb_export", "rkb_pdf"}
+    assert server.tools()["rkb_search"]["project"]["enum"] == ["demo"]
     assert server("rkb_show", uid=foreign) == server("rkb_links", uid=foreign) == []
     for tool, arguments in (("rkb_search", {"project": "other", "phrase": "drift"}),
                             ("rkb_write", {"request_id": "x", "record": record("note", "x", "x")})):
@@ -148,6 +174,11 @@ def scope(uids):
     server = Server(home=STORE)  # case 2
     assert {p["project"] for p in server("rkb_projects")} == {"demo", "other"}
     assert not {"rkb_bib", "rkb_export", "rkb_write"} & set(server.tools())
+    assert "enum" not in server.tools()["rkb_search"]["project"]
+    # Case 23: this server would open the foreign UID, so only the project's list can show that it does not belong.
+    assert server("rkb_show", uid=foreign)[0]["project"] == "other"
+    members = {x["uid"] for x in pages(server, "rkb_list", limit=2, project="demo")}
+    assert foreign not in members and set(uids.values()) <= members
     server.close()
 
 
@@ -170,6 +201,11 @@ def storing(uids):
     # Case 10
     twin = {"title": "Another title", "DOI": "doi:10.5555/Synthetic.A"}
     assert server.refused("rkb_cite", request_id="n-3", entry=twin).startswith("DUPLICATE DOI: " + uids["seed-1"])
+    # Case 28: the named work is another one, and only reading it shows that.
+    clash = {"title": "Unrelated", "DOI": "10.5555/synthetic.c", "citation-key": "zeta2021drift"}
+    said = server.refused("rkb_cite", request_id="n-7", entry=clash)
+    assert said.startswith("DUPLICATE citation key: " + uids["seed-1"])
+    assert server("rkb_bib", project="demo", find=uids["seed-1"])[0]["csl"]["DOI"] != clash["DOI"]
     # Case 11
     longer = record("note", "Claim audit: longer", f"RKB claim audit v1\nClaim: {CLAIM[:-1]}, but not at 40 C.")
     longer = server("rkb_write", **write("n-4", longer))[0]["uid"]
@@ -177,6 +213,27 @@ def storing(uids):
     assert set(found) == {longer, uids["ca-demo-3"]}
     assert [u for u in found if server("rkb_show", uid=u)[0]["text"].splitlines()[1] == "Claim: " + CLAIM] == [uids["ca-demo-3"]]
     assert count() == before + 1
+
+    # Case 25: the same line in a note without the marker, and in a check of another claim.
+    text = f"RKB claim audit v1\nClaim: {CLAIM}\nVerdict: supported."
+    server("rkb_write", **write("d-1", record("note", "Reading list", "To do\nClaim: " + CLAIM)))
+    rival = server("rkb_write", **write("d-2", record("claim", "Other claim", "Q7 is cheap.", [("basis", uids["seed-2"], 1)])))[0]["uid"]
+    decoy = server("rkb_write", **write("d-3", record("check", "Other", text, [("checks", rival, 1)],
+                                                      body={"outcome": "pass"})))[0]["uid"]
+    assert audits(server, CLAIM, uids["seed-3"]) == [uids["ca-demo-3"]] and audits(server, CLAIM, rival) == [decoy]
+    assert audits(server, CLAIM) == []
+
+    # Case 26: the note of case 12, once a claim record exists.
+    words, old_note = "Q7 stops all drift.", first[0]["uid"]
+    assert audits(server, words) == [old_note]
+    target = server("rkb_write", **write("k-1", record("claim", "Q7 stops drift", words, [("basis", uids["seed-2"], 1)])))
+    pins = [("checks", target[0]["uid"], 1), ("context", uids["ca-demo-2"], 1)]
+    check = record("check", note["title"], note["text"], pins, body={"outcome": "fail"})
+    assert server.refused("rkb_write", **write("k-2", dict(check, uid=old_note, expected=1))).startswith("CONFLICT")
+    check = record("check", note["title"], note["text"], [*pins, ("context", old_note, 1)], body={"outcome": "fail"})
+    made = server("rkb_write", **write("k-3", check))[0]["uid"]
+    assert audits(server, words, target[0]["uid"]) == [made]
+    assert server("rkb_show", uid=old_note)[0]["revision"] == 1
 
     # Search is literal, ignores body and sorts by title.
     server("rkb_write", **write("n-5", record("note", "A plain title", "zebra " * 9 + "word", body={"hidden": "quagga"})))
@@ -208,13 +265,30 @@ def storing(uids):
     late = record("note", "Late", "late", [("context", old["uid"], 1)])
     assert server.refused("rkb_write", **write("r-3", late)) == "invalid or stale pin"
     assert count() == before
-    # The audit is revised, not added again.
-    audit = server("rkb_show", uid=uids["ca-demo-3"])[0]
-    again = record("check", audit["title"], audit["text"] + "\nThe passage from A was corrected.",
-                   [("checks", uids["seed-3"], 1), ("context", old["uid"], 2), ("context", uids["ca-demo-2"], 1)],
-                   body=dict(audit["body"], verdict="refuted", outcome="fail"), uid=audit["uid"], expected=1)
+    # Case 27: A now disagrees as well. The revision replaces everything, and all its parts agree.
+    audit = server("rkb_show", uid=audits(server, CLAIM, uids["seed-3"])[0])[0]
+    evidence = [{"uid": old["uid"], "revision": 2, "class": "refutes", "level": "passage"},
+                {"uid": uids["ca-demo-2"], "revision": 1, "class": "refutes", "level": "abstract"}]
+    text = "\n".join((
+        "RKB claim audit v1", "Claim: " + CLAIM, "Verdict: refuted. Confidence: moderate.",
+        "Evidence: A, corrected, ratio 0.95; B, ratio 0.97.",
+        "Strongest contrary evidence: none left. The first version of A, ratio 0.53, was corrected.",
+        "Limitations: B read as abstract only; retractions not checked.",
+        "Falsifier: a blinded comparison at 20 C with a ratio of 0.4 to 0.6."))
+    again = record("check", audit["title"], text, [("checks", uids["seed-3"], 1)]
+                   + [("context", e["uid"], e["revision"]) for e in evidence],
+                   body=dict(audit["body"], verdict="refuted", outcome="fail", evidence=evidence),
+                   uid=audit["uid"], expected=audit["revision"])
     assert server("rkb_write", **write("r-4", again)) == [{"uid": audit["uid"], "revision": 2}]
     assert count() == before
+    back = server("rkb_show", uid=audit["uid"])[0]
+    body = back["body"]
+    assert back["text"] == text and f"Verdict: {body['verdict']}. Confidence: {body['confidence']}." in text
+    assert body["outcome"] == {"supported": "pass", "refuted": "fail"}.get(body["verdict"], "cannot_assess")
+    out = [x for x in pages(server, "rkb_links", uid=audit["uid"]) if x["direction"] == "out"]
+    assert not any(x["stale"] for x in out) and {(x["uid"], x["revision"]) for x in out if x["relation"] == "context"} == {
+        (e["uid"], e["revision"]) for e in body["evidence"]}
+    assert audits(server, CLAIM, uids["seed-3"]) == [audit["uid"]]
     server.close()
 
 
@@ -233,7 +307,15 @@ def command():
     assert run(write).stderr == "rkb: request id reused with different data\n"
     wrong = run(read.replace("--project demo", "--project none"))
     assert wrong.returncode == 1 and wrong.stderr.startswith("rkb:")
-    return lambda: run(read)
+    # A wrapper that takes the lock itself works alone. With a second lock it looks like a running queue.
+    wrapper = BIN / "library"
+    wrapper.write_text('#!/bin/sh\nexec flock -n "$STORE" rkb --store "$STORE" "$@"\n')
+    wrapper.chmod(0o700)
+    alone = "library --project demo projects"
+    assert json.loads(run(alone).stdout)[0]["project"] == "demo"
+    twice = run('flock -n "$STORE" ' + alone)
+    assert (twice.returncode, twice.stdout, twice.stderr) == (1, "", "")
+    return lambda: (run(read), run(alone))
 
 
 def queued(read):
@@ -258,8 +340,8 @@ def queued(read):
         assert held.p.wait(10) == 1  # no server at all while the project is held
         held.p.stdin.close()
         held.p.stdout.close()
-        busy = read()  # case 13
-        assert (busy.returncode, busy.stdout, busy.stderr) == (1, "", "")
+        for busy in read():  # case 13
+            assert (busy.returncode, busy.stdout, busy.stderr) == (1, "", "")
         until("open demo", "open demo")
         server = Server(*args)
         assert "rkb_write" in server.tools()  # it has started
@@ -282,7 +364,7 @@ def queued(read):
         queue.wait()
         queue.stdin.close()
         queue.stdout.close()
-    assert read().returncode == 0
+    assert [p.returncode for p in read()] == [0, 0]
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -303,4 +385,4 @@ with tempfile.TemporaryDirectory() as tmp:
     storing(ids)
     queued(command())
     assert json.loads(cli(STORE, "doctor").stdout)[0]["integrity"] == "ok"
-    print("ok: checked acceptance cases 1 to 13")
+    print("ok: checked acceptance cases 1 to 13 and 23 to 28")

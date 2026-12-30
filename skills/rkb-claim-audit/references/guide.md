@@ -94,9 +94,10 @@ test -d "$STORE" && flock -n "$STORE" rkb --store "$STORE" --project demo search
 with 1, but prints a line that begins with `rkb:`. Do not run the command without `flock`, and do not stop the queue.
 Use a session whose `rkb-mcp` has the `--socket` of that queue, or report the library as not searched.
 
-With a wrapper, put it in place of `rkb --store "$STORE"`. If the wrapper takes the lock itself, leave out `flock`:
-with both, it looks as if a queue were running. If a wrapper hides the store, so that you cannot take the lock, ask
-the user to confirm that no queue is running, or that the wrapper takes the lock itself.
+**With a wrapper,** the lock must be real too. Either you know the store and put the wrapper in place of `rkb --store
+"$STORE"` above, or the wrapper's own text shows that it runs `rkb` under `flock -n` on that store. Then leave out
+your `flock`: with both, it looks as if a queue were running. If neither is so, do not read or write through it, and
+report the library as not searched. That somebody says the queue is stopped is not enough: it can start at any moment.
 
 | Audit step | Command after `--project SLUG` |
 | --- | --- |
@@ -130,7 +131,9 @@ different set of request IDs. The command has no simple way to add a work, so li
 | RKB fails in the middle | Verdict from what was read | Which searches failed; not "no records" |
 | No public search | Verdict from RKB and local papers, confidence `low` | Contrary public evidence was not sought |
 | No local search | Full verdict | Own papers outside RKB were not searched |
-| No RKB and no Paper Search | No verdict | Which tools are needed |
+| No RKB and no Paper Search | `insufficient evidence`, confidence `low` | That nothing was searched, and which tools are needed |
+| The project is not the requested one | As for "No RKB" | Which project the server has, and that it was not used |
+| The search for an earlier audit is incomplete | Full verdict | Nothing was stored, because a duplicate cannot be ruled out |
 
 ## Limits
 
