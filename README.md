@@ -291,10 +291,18 @@ A claim directly on a work needs its own `locator`.
   `doi`, `arxiv`, `arxiv_id` or `url`. All versions of an arXiv paper are one work, and the version given is kept.
   A source that names another version than a stored one, or none, is refused.
   Optional are `venue`, `type` (a CSL type) and `citation-key`.
+- **arXiv numbers** are `2101.12345`, or `hep-th/9901001` with an archive that existed until 2007, each also with a version. A subject
+  class is dropped: `math.GT/0309136` is `math/0309136`. They may follow `arXiv:`, `10.48550/arXiv.` (also as a `doi.org` link)
+  or `https://arxiv.org/abs/` or `/pdf/`. Without one of these, and outside `arxiv` and `arxiv_id`, a number counts only if its year,
+  month and length are possible. Any other `id`, such as `pubmed/1234567`, identifies nothing here.
 - **Matches** are by DOI or arXiv number. The plan is refused if several works match, only the title does, or the title,
   year, authors, URL or an identifier differs from what is stored, also if a stored one would no longer show. An existing
   entry must be equal to the one planned, and must describe the current revision of its work. Nothing is chosen or merged
   for you: settle it with `rkb_cite`, or name the work with `use`.
+- **Conflicts** that RKB would refuse are found by `plan`, and again by `apply` before its first row: a citation key that another work
+  or source has, in capitals or not, another work of the same title that nothing tells apart, and an entry over 1 MiB.
+- **Malformed works,** as an old import may have left them, do not stop a scan. `inventory` lists the fields concerned under `malformed`.
+  A source that matches such a work, or whose identifier is somewhere in such a field, is refused: describe the work with `rkb_cite`.
 - **Not atomic.** `apply` stores row by row and prints a receipt for each. If it stops, the rows before stay. After an unknown
   outcome or a closed queue, apply the same plan again: stored rows give the same receipts. After a refusal, correct the
   cause and plan again with the same batch and keys. A stored row cannot be changed this way, and another batch or key

@@ -31,11 +31,29 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True)
 
 
+def emit(value):
+    # A lone surrogate in a stored record becomes the JSON escape that it came from.
+    print(encode(value).encode("utf-8", "backslashreplace").decode(), flush=True)
+
+
+def loads(text):
+    """Read what RKB gives. A stored number that Python cannot write again stays text, so one record cannot stop a scan."""
+    def number(kind):
+        def read(digits):
+            try:
+                value = kind(digits)
+            except ValueError:  # too many digits
+                return digits
+            return digits if value in (float("inf"), -float("inf")) else value
+        return read
+    return json.loads(text, parse_int=number(int), parse_float=number(float))
+
+
 def call(name, **arguments):
     result = mcp.request("tools/call", {"name": "rkb_" + name, "arguments": arguments})
     text = result["content"][0]["text"]
     require(not result.get("isError"), text)
-    return json.loads(text)
+    return loads(text)
 
 
 def pages(name, **arguments):
@@ -68,26 +86,46 @@ def title_key(text):
     return "".join(c for c in unicodedata.normalize("NFC", text).casefold() if c.isalnum())
 
 
+# Every archive of the identifiers used until March 2007. Other services also write a name, a slash and seven digits.
+ARCHIVES = ("acc-phys|adap-org|alg-geom|ao-sci|astro-ph|atom-ph|bayes-an|chao-dyn|chem-ph|cmp-lg|comp-gas|cond-mat|cs|dg-ga|"
+            "funct-an|gr-qc|hep-ex|hep-lat|hep-ph|hep-th|math|math-ph|mtrl-th|nlin|nucl-ex|nucl-th|patt-sol|physics|"
+            "plasm-ph|q-alg|q-bio|quant-ph|solv-int|supr-con")
 # All versions of an arXiv paper are one work, but which one was read is part of its provenance.
-ARXIV = re.compile(r"(?:arxiv:\s*|https?://(?:www\.)?arxiv\.org/(?:abs|pdf)/"
+ARXIV = re.compile(r"(arxiv:\s*|https?://(?:www\.)?arxiv\.org/(?:abs|pdf)/"
                    r"|(?:doi:\s*|https?://(?:dx\.)?doi\.org/)?10\.48550/arxiv\.)?"
-                   r"((?:[a-z][a-z0-9.-]*/[0-9]{7}|[0-9]{4}\.[0-9]{4,5}))(v[1-9][0-9]*)?(?:\.pdf)?", re.I | re.A)
+                   rf"(?:({ARCHIVES})(?:\.[a-z-]+)?/([0-9]{{7}})|([0-9]{{4}}\.[0-9]{{4,5}}))"
+                   r"(v[1-9][0-9]*)?(?:\.pdf)?", re.I | re.A)
+# The year and month that begin a number, and the length that it had then.
+DATED = re.compile(r"[a-z-]+/(?:9[1-9]|0[0-7])(?:0[1-9]|1[0-2])[0-9]{3}"
+                   r"|(?:0[7-9]|1[0-4])(?:0[1-9]|1[0-2])\.[0-9]{4}|(?:1[5-9]|[2-9][0-9])(?:0[1-9]|1[0-2])\.[0-9]{5}")
+ARXIV_FIELDS = ("arXiv", "arxiv", "arxiv_id")
+
+
+def arxiv(field, value):
+    """The number, without a subject class, and the version. Where nothing says arXiv, only a number with a date is one."""
+    match = ARXIV.fullmatch(value.strip())
+    if not match:
+        return None
+    label, archive, old, new, version = match.groups()
+    number = f"{archive.lower()}/{old}" if old else new
+    if not label and field not in ARXIV_FIELDS and not DATED.fullmatch(number):
+        return None
+    return number, version and version.lower()
 
 
 def named(items):
-    """The texts that may identify a work, each with its arXiv match."""
+    """The texts that may identify a work, each with its arXiv number and version."""
     for item in items:
-        for key in ("id", "DOI", "doi", "arXiv", "arxiv", "arxiv_id", "URL", "url"):
+        for key in ("id", "DOI", "doi", *ARXIV_FIELDS, "URL", "url"):
             if isinstance(item.get(key), str):
-                value = item[key].strip()
-                yield value, ARXIV.fullmatch(value)
+                yield item[key].strip(), arxiv(key, item[key])
 
 
 def identifiers(*items):
     ids = set()
     for value, match in named(items):
         if match:
-            ids.add(("arxiv", match[1].lower()))
+            ids.add(("arxiv", match[0]))
         try:
             doi = mcp.normal({"title": "-", "DOI": value}).get("DOI")
         except mcp.Problem:
@@ -98,7 +136,37 @@ def identifiers(*items):
 
 
 def versions(*items):
-    return {match[2].lower() for _, match in named(items) if match and match[2]}
+    return {match[1] for _, match in named(items) if match and match[1]}
+
+
+def blank(value):
+    return value is None or isinstance(value, str) and not value.strip()
+
+
+def usable(field, value):
+    """Whether this has the form of its field. An empty date or list has not."""
+    if field in ARXIV_FIELDS:
+        return isinstance(value, str) and arxiv(field, value) is not None
+    try:
+        return field in mcp.normal({"title": "-", field: value})
+    except mcp.Problem:
+        return False
+
+
+CSL_FIELDS = {"type", "title", "container-title", "publisher", "abstract", "DOI", "URL", "citation-key", "volume",
+              "issue", "page", "author", "issued", *ARXIV_FIELDS}
+
+
+def unusable(csl, body, entry):
+    """What a stored work has in a known field without the form of that field."""
+    found = {k: v for k, v in csl.items() if k in CSL_FIELDS and not usable(k, v) and
+             (v is None or k in ("author", "issued") or not blank(v))}  # blank text is only missing
+    if not entry:  # an entry takes the place of what the work itself says
+        found.update({k: body[k] for k in ("DOI", "doi", "URL", "url", *ARXIV_FIELDS)
+                      if not blank(body.get(k)) and not usable({"doi": "DOI", "url": "URL"}.get(k, k), body[k])})
+        if "csl" in body and not isinstance(body["csl"], dict):
+            found["csl"] = body["csl"]
+    return found
 
 
 SOURCE_FIELDS = {"title", "year", "authors", "id", "doi", "arxiv", "arxiv_id", "url", "venue", "type",
@@ -113,6 +181,7 @@ def citation(source):
             "missing or invalid authors")
     year = source.get("year")
     require(type(year) is int and 1 <= year <= 9999, "missing or invalid year")
+    require(isinstance(source.get("id"), (str, type(None))), "id must be text")
     ids = identifiers(source)
     require(ids and len(ids) == len(dict(ids)), "missing or conflicting DOI/arXiv identity")
     entry = dict(title=source["title"], type=source.get("type", "document"),
@@ -125,21 +194,18 @@ def citation(source):
             require(any(k == ("doi" if field.lower() == "doi" else "arxiv")
                         for k, _ in identifiers({field: source[field]})), "invalid identifier field")
     for field, dest in (("url", "URL"), ("venue", "container-title"), ("citation-key", "citation-key")):
-        if source.get(field):
+        if source.get(field) not in (None, ""):  # anything else of the wrong type is refused below
             entry[dest] = source[field]
     given = versions(source)
     require(len(given) < 2, "conflicting arXiv versions")
     entry.update({"arXiv": entry["arXiv"] + v for v in given})
-    csl = mcp.normal(entry)
-    preview = dict(kind="work", title=csl["title"], text=mcp.reference(csl), body={"csl": csl})
-    require(len(encode(preview).encode()) <= mcp.LIMIT, "entry too large")
-    return csl
+    return mcp.normal(entry)
 
 
 def catalogue(project):
     """Every work with its identity. Fails instead of giving a mixture if the bibliography changes meanwhile."""
     def state():
-        return [row["state"] for row in json.loads(mcp.query(["entries", project, "-", "1", "0"]))]
+        return [row["state"] for row in loads(mcp.query(["entries", project, "-", "1", "0"]))]
 
     before, books = state(), []
     for row in pages("bib", project=project):
@@ -149,17 +215,26 @@ def catalogue(project):
         # A note goes on describing a work that has been revised since.
         outdated = bool(entry and entry["uid"] != row["uid"] and
                         any(x["direction"] == "out" and x["stale"] for x in pages("links", uid=entry["uid"])))
-        ids = identifiers(csl, body)
-        missing = [k for k in ("title", "author") if not csl.get(k)]
-        if not mcp.year(csl):
+        # An entry hides what an imported work says in its own CSL, which may have more identifiers.
+        items = [csl, body, *([body["csl"]] if isinstance(body.get("csl"), dict) else [])]
+        malformed = unusable(csl, body, entry)
+        missing = [k for k in ("title", "author") if blank(csl.get(k)) or k in malformed]
+        if "issued" in malformed or not mcp.year(mcp.normal({"title": "-", "issued": csl.get("issued")})):
             missing.append("issued")
         if not identifiers(csl):
             missing.append("DOI/arXiv")
-        books.append(dict(work=target(row), entry=entry, outdated=outdated, csl=csl, missing=missing,
-                          identifiers=sorted(ids), arxiv_versions=sorted(versions(csl, body)), title=work["title"],
-                          legacy={k: body[k] for k in ("year", "authors") if k in body}))
+        books.append(dict(work=target(row), entry=entry, outdated=outdated, csl=csl, missing=missing, malformed=malformed,
+                          identifiers=sorted(identifiers(*items)), arxiv_versions=sorted(versions(*items)),
+                          title=work["title"],
+                          legacy={k: body[k] for k in ("year", "authors", "URL", "url") if k in body}))
     require(state() == before, "bibliography changed during the scan, run it again")
     return books
+
+
+def titles(book):
+    """The title in the bibliography, or that of the record if there is none, and that of the record."""
+    stated = book["csl"].get("title")
+    return [title_key(stated if isinstance(stated, str) and stated.strip() else book["title"]), title_key(book["title"])]
 
 
 def resolve(entry, books):
@@ -169,27 +244,58 @@ def resolve(entry, books):
     require(key, "empty normalized title")
     matches = [b for b in books if ids.intersection(b["identifiers"])]
     require(len(matches) <= 1, "ambiguous identifiers")
+    for _, value in ids:
+        mention = re.compile(rf"(?<!\w){re.escape(value)}(?:v\d+)?(?!\w)", re.I)
+        for b in books:
+            require(b in matches or not b["malformed"] or not mention.search(encode(b["malformed"])),
+                    f"work {b['work']['uid']} has this identifier in a malformed field, review it with rkb_cite")
     if not matches:
-        require(not any(key in (title_key(b["title"]), title_key(b["csl"]["title"])) for b in books),
-                "title-only match requires review")
+        require(not any(key in titles(b) for b in books), "title-only match requires review")
         return {"action": "create"}
     book, = matches
     combined = ids.union(book["identifiers"])
     require(len(combined) == len(dict(combined)), "conflicting stored identifiers")
     require(versions(entry).issuperset(book["arxiv_versions"]), "stored arXiv version differs or would be lost")
-    require(key == title_key(book["csl"]["title"]), "identifier matches a different title")
+    require(not book["malformed"],
+            "stored work has malformed fields, review it with rkb_cite: " + ", ".join(book["malformed"]))
+    require(key == titles(book)[0], "identifier matches a different title")
     require(not book["outdated"], "entry describes an older revision of the work, review it with rkb_cite")
     if book["entry"] or set(book["csl"]) - {"title", "DOI", "URL"}:
         require(encode(book["csl"]) == encode(entry), "existing entry differs, review with rkb_bib and rkb_cite")
         return dict(action="reuse", work=book["work"], entry=book["entry"])
-    require(ids.issuperset(book["identifiers"]) and set(book["csl"]) <= set(entry),
+    # RKB shows only one of two URL fields, even if that is blank.
+    urls = {u for u in (book["csl"].get("URL"), book["legacy"].get("URL"), book["legacy"].get("url")) if not blank(u)}
+    require(ids.issuperset(book["identifiers"]) and (not urls or "URL" in entry),
             "source lacks a stored identifier or URL, which the description would hide")
-    require(book["csl"].get("URL") in (None, entry.get("URL")), "stored URL differs")
+    require(urls <= {entry.get("URL")}, "stored URL differs")
     year, authors = (book["legacy"].get(k) for k in ("year", "authors"))
     require(year in (None, "", int(mcp.year(entry)), mcp.year(entry)), "stored year differs")
     names = [a.get("literal") or " ".join(filter(None, (a.get("given"), a["family"]))) for a in entry["author"]]
     require(not authors or list(map(title_key, authors)) == list(map(title_key, names)), "stored authors differ")
     return dict(action="describe", work=book["work"])
+
+
+def storable(entry, work, books):
+    """Refuse what RKB would refuse when it stores this entry, before any row is stored."""
+    key, title, doi = entry.get("citation-key", "").lower(), title_key(entry["title"]), entry.get("DOI")
+    for book in books:
+        if work and book["work"]["uid"] == work["uid"]:
+            continue
+        csl, uid = book["csl"], book["work"]["uid"]
+        require(not key or key != str(csl.get("citation-key") or "").lower(), f"work {uid} has this citation key")
+        if title != titles(book)[0] or doi and dict(identifiers({"DOI": csl.get("DOI")})).get("doi", doi) != doi:
+            continue
+        try:
+            year = csl["issued"]["date-parts"][0][0]
+        except (KeyError, TypeError, IndexError):
+            year = None
+        if year in (None, "") or str(year) == mcp.year(entry):
+            apart = show((book["entry"] or book["work"])["uid"])["body"].get("distinct_from") or []
+            require(work and work["uid"] in apart, f"work {uid} has the same title")
+    record = dict(kind="work", title=entry["title"], text=mcp.reference(entry), body={"csl": entry})
+    if work:
+        record.update(kind="note", pins=[dict(work, rel="context")])
+    require(len(encode(record).encode()) <= mcp.LIMIT, "entry too large")
 
 
 def graph(record, kinds):
@@ -229,7 +335,7 @@ def graph(record, kinds):
 def prepare(project, rows, applying=False, existing_only=False):
     require(isinstance(rows, list) and rows, "empty batch")
     books = catalogue(project) if any("source" in row for row in rows) else []
-    kinds, ids, titles, uids = {}, set(), set(), set()
+    kinds, ids, names, uids, cited = {}, set(), set(), set(), set()
     for n, row in enumerate(rows, 1):
         key = None
         try:
@@ -242,10 +348,15 @@ def prepare(project, rows, applying=False, existing_only=False):
                 entry = citation(row["source"])
                 found = resolve(entry, books)
                 require(not existing_only or found["action"] != "create", "no existing work for this source")
-                require(not ids.intersection(identifiers(entry)) and title_key(entry["title"]) not in titles,
+                require(not ids.intersection(identifiers(entry)) and title_key(entry["title"]) not in names,
                         "duplicate source in batch")
                 ids.update(identifiers(entry))
-                titles.add(title_key(entry["title"]))
+                names.add(title_key(entry["title"]))
+                if found["action"] != "reuse":  # which stores nothing
+                    storable(entry, found.get("work"), books)
+                    cite = entry.get("citation-key", "").lower()
+                    require(not cite or cite not in cited, "duplicate citation key in batch")
+                    cited.add(cite)
                 if applying:
                     # A lost reply can leave the entry already present. Retry the original call verbatim.
                     old = row["binding"]
@@ -311,12 +422,12 @@ def store(plan):
             ref = receipt
         require(target(show(ref["uid"])) == ref, "stale record or replayed receipt")
         refs[key] = ref
-        print(encode(dict(key=key, target=ref, receipt=receipt, request_id=request if receipt else None)), flush=True)
+        emit(dict(key=key, target=ref, receipt=receipt, request_id=request if receipt else None))
     for ref in refs.values():
         require(target(show(ref["uid"])) == ref, "record changed during import")
         for link in pages("links", uid=ref["uid"]):
             if link["stale"]:
-                print(encode(dict(record=ref["uid"], **edge(link))))
+                emit(dict(record=ref["uid"], **edge(link)))
 
 
 def edge(link):
@@ -348,9 +459,8 @@ def trace(uid):
             for field in ("locator", "access"):
                 if not isinstance(body.get(field), str) or not body[field].strip():
                     warnings.append("missing_" + field)
-        print(encode(dict(**target(row), kind=row["kind"], origin=row["origin"],
-                          locator=body.get("locator"), access=body.get("access"),
-                          warnings=warnings, links=[edge(link) for link in links])))
+        emit(dict(**target(row), kind=row["kind"], origin=row["origin"], locator=body.get("locator"),
+                  access=body.get("access"), warnings=warnings, links=[edge(link) for link in links]))
 
 
 def main():
@@ -385,7 +495,7 @@ def main():
     mcp.restrict(args.project, args.command == "apply")
     if args.command == "inventory":
         for book in catalogue(args.project):
-            print(encode(book))
+            emit(book)
     elif args.command == "trace":
         trace(args.uid)
     elif args.command == "plan":
@@ -401,7 +511,7 @@ def main():
                     sources.append(source)
             rows = [dict(key=f"source-{n}", source=s) for n, s in enumerate(sources, 1)]
         prepare(args.project, rows, existing_only=args.existing_only)
-        print(encode(dict(project=args.project, batch=args.batch, rows=rows)))
+        emit(dict(project=args.project, batch=args.batch, rows=rows))
     else:
         plan = json.loads(args.file.read_text(encoding="utf-8"), object_pairs_hook=mcp.unique)
         require(set(plan) == {"project", "rows", "batch"} and plan["project"] == args.project, "wrong plan or project")

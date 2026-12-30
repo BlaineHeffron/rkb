@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -131,6 +132,9 @@ def planning():
     unplanned("conflicting arXiv versions", [dict(preprint, url="https://arxiv.org/abs/2101.12345v1")],
               "--sources-only")
     unplanned("no existing work", [preprint], "--sources-only", "--existing-only")
+    for field in ("url", "venue", "citation-key", "type", "id"):
+        for value in (0, False, [], {}):
+            unplanned("must be text", [dict(meta("Typed", "-", doi="10.5555/typed"), **{field: value})], "--sources-only")
     unplanned("missing record", [dict(key="x", use=other)])
     unplanned("stale reference", [dict(key="x", use=dict(w, revision=2))])
     assert size() == before
@@ -274,8 +278,169 @@ def versions():
               "--sources-only")
 
 
+def database(work):
+    """Do what no command does: count every revision, or add works as an import of an earlier version left them."""
+    db = sqlite3.connect(store / "store.db", isolation_level=None)
+    db.execute("pragma foreign_keys=on")
+    db.execute("begin")
+    result = work(db)
+    db.execute("commit")
+    db.close()
+    return result
+
+
+def stored():
+    return database(lambda db: db.execute("select count(*) from revision").fetchone()[0])
+
+
+def imported(title, body):
+    def work(db):
+        name, = db.execute("select 'item-' || count(*) from record").fetchone()
+        number = db.execute("insert into record(project,kind,origin,external) values('demo','work','zotero',?)",
+                            (name,)).lastrowid
+        db.execute("insert into revision(id,n,title,text,body) values(?,1,?,'x',?)",
+                   (number, title, body if isinstance(body, str) else json.dumps(body)))
+        return dict(uid=db.execute("select uid from record where id=?", (number,)).fetchone()[0], revision=1)
+    return database(work)
+
+
+def meta(title, id, **more):
+    return dict(dict(title=title, id=id, authors=["Team"], year=2020), **more)
+
+
+def damaged():
+    """A malformed work is flagged and refused where it matters, and stops nothing else."""
+    shapes = [dict(issued={"date-parts": [[]]}), dict(issued={"date-parts": 5}), dict(issued=None), dict(issued="2020"),
+              dict(issued=""), dict(title=None), dict(title=5), dict(title=["Damaged"]), dict(author="Team"),
+              {"citation-key": 7}, dict(arXiv="pubmed/1234567"), dict(URL=False)]
+    refs = [imported(f"Damaged {n}", dict(csl={"type": "book", "title": f"Damaged {n}", "DOI": f"10.5555/damaged.{n}",
+                                               **shape})) for n, shape in enumerate(shapes)]
+    # Numbers that Python cannot write, and half a character.
+    for n, value in enumerate(("1e999", "9" * 5000, '"\\ud800"')):
+        imported(f"Odd {n}", '{"csl":{"title":"Odd %d","DOI":"10.5555/odd.%d","volume":%s}}' % (n, n, value))
+    hidden = imported("Unclear", dict(DOI="see 10.5555/Unclear or arXiv:2103.00001v2"))
+    imported("Listed", dict(csl="none", arxiv=2103.00002, id="10.5555/listed"))
+    before, books = stored(), {b["work"]["uid"]: b for b in run("inventory")}
+    for n, (ref, shape) in enumerate(zip(refs, shapes)):
+        book, (field,) = books[ref["uid"]], shape
+        assert book["malformed"] == shape and book["title"] == f"Damaged {n}", book
+        assert ["doi", f"10.5555/damaged.{n}"] in book["identifiers"] and len(book["identifiers"]) == 1
+        assert field not in ("title", "author", "issued") or field in book["missing"]
+        unplanned("malformed fields", [meta(f"Damaged {n}", f"10.5555/damaged.{n}")], "--sources-only")
+        if field == "title":
+            unplanned("title-only", [meta(f"Damaged {n}", "10.5555/elsewhere")], "--sources-only")
+    assert set(next(b for b in books.values() if b["title"] == "Listed")["malformed"]) == {"csl", "arxiv"}
+    for identity in ("10.5555/unclear", "arXiv:2103.00001", "arXiv:2103.00002"):
+        unplanned("malformed field", [meta("Clear", identity)], "--sources-only")
+    assert list(books[hidden["uid"]]["malformed"]) == ["DOI"]
+    assert plan([meta("Clear", "10.5555/uncl")], "--sources-only")["rows"][0]["binding"] == {"action": "create"}
+    assert stored() == before
+
+    # Without a title of its own, a work goes by that of its record. A blank URL is none, but does not hide another.
+    bare = imported("Bare", dict(csl=dict(DOI="10.5555/bare")))
+    empty = imported("Empty", dict(id="10.5555/empty", url=" "))
+    doc = plan([meta("Bare", "10.5555/bare"), meta("Empty", "10.5555/empty")], "--sources-only", batch="audit-05")
+    assert [r["binding"] for r in doc["rows"]] == [dict(action="describe", work=ref) for ref in (bare, empty)]
+    assert [r["target"] for r in apply(doc)] == [bare, empty]
+    imported("Covered", dict(id="10.5555/covered", URL="", url="https://example.org/covered"))
+    unplanned("would hide", [meta("Covered", "10.5555/covered")], "--sources-only")
+    unplanned("stored URL", [meta("Covered", "10.5555/covered", url="https://example.org/")], "--sources-only")
+    assert plan([meta("Covered", "10.5555/covered", url="https://example.org/covered")], "--sources-only")
+
+    # What an entry hides of an imported work still identifies it.
+    own = imported("Overlaid", dict(csl=dict(title="Overlaid", DOI="10.5555/overlaid", arXiv="2103.00003v2")))
+    tool("cite", request_id="overlay", entry=dict(title="Overlaid", DOI="10.5555/overlaid"), about=own)
+    book = next(b for b in run("inventory") if b["work"] == own)
+    assert "arXiv" not in book["csl"] and book["arxiv_versions"] == ["v2"] and book["malformed"] == {}
+    assert book["identifiers"] == [["arxiv", "2103.00003"], ["doi", "10.5555/overlaid"]]
+    unplanned("different title", [meta("New name", "arXiv:2103.00003v2")], "--sources-only")
+
+
+def numbers():
+    """Only what is known to be an arXiv number is one, in new metadata and in stored works."""
+    known = (("hep-th/9901001v2", "hep-th/9901001", "v2"), ("math.GT/0309136", "math/0309136", None),
+             ("arXiv:cond-mat.str-el/9901002v1", "cond-mat/9901002", "v1"), ("0704.0001", "0704.0001", None),
+             ("https://arxiv.org/abs/q-alg/9501001v3", "q-alg/9501001", "v3"), ("2104.12345v12", "2104.12345", "v12"),
+             ("https://doi.org/10.48550/arXiv.2104.00001", "2104.00001", None))
+    others = ("pubmed/1234567", "PubMed/9901001", "dataset/2104001", "math/9913001", "1234.5678", "2104.1234", "0704.00001")
+    refs = [add(f"number-{n}", kind="work", title=f"Numbered {n}", text="x", body=dict(id=text))
+            for n, text in enumerate([text for text, _, _ in known] + list(others))]
+    books = {b["work"]["uid"]: b for b in run("inventory")}
+    doc = plan([meta(f"Numbered {n}", text) for n, (text, _, _) in enumerate(known)], "--sources-only", batch="numbers")
+    assert [r["binding"] for r in doc["rows"]] == [dict(action="describe", work=ref) for ref in refs[:len(known)]]
+    apply(doc)
+    for ref, (text, number, version) in zip(refs, known):
+        book = books[ref["uid"]]
+        assert ["arxiv", number] in book["identifiers"] and book["arxiv_versions"] == [version] * bool(version), book
+        entry, = tool("bib", project="demo", find=ref["uid"])
+        assert entry["csl"]["arXiv"] == number + (version or "")
+        assert tool("show", uid=ref["uid"])[0]["body"] == dict(id=text)
+    for n, text in enumerate(others, len(known)):
+        assert books[refs[n]["uid"]]["identifiers"] == []
+        unplanned("identity", [meta(f"Numbered {n}", text)], "--sources-only")
+    # Another identifier still counts, and the title finds the work.
+    unplanned("title-only", [meta(f"Numbered {n}", text, doi="10.5555/generic")], "--sources-only")
+    unplanned("invalid identifier", [meta("Generic", "10.5555/generic", arxiv="pubmed/1234567")], "--sources-only")
+    assert plan([meta("Field", None, arxiv="2104.00009v2")], "--sources-only")["rows"][0]["binding"]["action"] == "create"
+
+
+def conflicts():
+    """What RKB would refuse half way is refused before the first row, and a retry is not a conflict."""
+    def keyed(name, key, **more):
+        return meta(name, "10.5555/" + name.lower(), **{"citation-key": key}, **more)
+
+    first, second = keyed("Keyed-A", "Key2020"), keyed("Keyed-B", "Other2020")
+    before = stored()
+    unplanned("duplicate citation key", [first, dict(second, **{"citation-key": "kEY2020"})], "--sources-only")
+    for name in ("Shared-1", "Shared-2"):  # RKB gives neither as key
+        imported(name, dict(csl={"type": "book", "title": name, "citation-key": "Shared"}))
+    unplanned("citation key", [first, dict(second, **{"citation-key": "shared"})], "--sources-only")
+    before += 2
+    rows = [dict(key="a", source=first), dict(key="b", source=second), record("n", "note", "context", "a", x="\0")]
+    doc = plan(rows, batch="audit-06")
+    bent = json.loads(json.dumps(doc))
+    bent["rows"][1]["source"]["citation-key"] = "KEY2020"
+    assert refused("duplicate citation key", bent) == [] and stored() == before
+    prefix = refused("not a rollback", doc)
+    assert [r["key"] for r in prefix] == ["a", "b"] and stored() == before + 2
+    # The stored rows have their own keys, and the same plan or a new one gives the same receipts or works.
+    assert refused("not a rollback", doc) == prefix and stored() == before + 2
+    rows[2]["record"]["body"] = {}
+    again = plan(rows, batch="audit-06")
+    assert [r["binding"]["action"] for r in again["rows"][:2]] == ["reuse", "reuse"]
+    assert [r["target"] for r in apply(again)[:2]] == [r["target"] for r in prefix] and stored() == before + 3
+    # Another work can take the key after the plan.
+    late = plan([meta("Filled", "10.5555/filled"), keyed("Keyed-C", "Late2020")], "--sources-only", batch="audit-07")
+    tool("cite", request_id="taker", entry={"title": "Taker", "citation-key": "LATE2020"})
+    before = stored()
+    assert refused("citation key", late) == [] and stored() == before
+
+    # Two works of one title: RKB takes them for one, unless something tells them apart.
+    twins = [add(f"same-{n}", kind="work", title="Same name", text="x", body=dict(id=f"10.5555/same.{n}")) for n in (1, 2)]
+    fresh, same = meta("Fresh", "10.5555/fresh"), [meta("Same name", f"10.5555/same.{n}") for n in (1, 2)]
+    before = stored()
+    unplanned("same title", [fresh, same[0]], "--sources-only")
+    assert stored() == before
+    tool("cite", request_id="apart", entry=dict(title="Same name"), about=twins[1], distinct_from=[twins[0]["uid"]])
+    apply(plan([same[0]], "--sources-only", batch="audit-08"))
+
+    # A description also has a pin, so it may be too large where a new work is not.
+    add("large", kind="work", title="Long", text="x", body=dict(id="10.5555/long"))
+    csl = {"title": "Long", "type": "document", "author": [{"literal": "Team"}], "issued": {"date-parts": [[2020]]},
+           "DOI": "10.5555/long", "container-title": ""}
+    note = dict(kind="note", title="Long", text="Team (2020). Long. . doi:10.5555/long", body=dict(csl=csl),
+                pins=[dict(rel="context", uid="0" * 32, revision=1)])
+    most = (1_048_576 - len(json.dumps(note))) // 2  # the venue is also in the text
+    before = stored()
+    unplanned("too large", [fresh, meta("Long", "10.5555/long", venue="v" * (most + 1))], "--sources-only")
+    assert stored() == before
+    doc = plan([fresh, meta("Long", "10.5555/long", venue="v" * most)], "--sources-only", batch="audit-09")
+    assert len(apply(doc)) == 2
+
+
 def paging():
     """More works and links than one page has, on every page."""
+    before = len(run("inventory"))
     for n in range(60):
         add(f"many-{n}", kind="work", title=f"Filler {n:02}", text="x", body=dict(id=f"10.5555/filler.{n}"),
             pins=[dict(w, rel="context")])
@@ -283,7 +448,7 @@ def paging():
     for n in range(6):
         tool("cite", request_id=f"large-{n}", entry=dict(title=f"Large {n}", abstract="x" * 400_000))
     books = run("inventory")
-    assert len(books) == len({b["work"]["uid"] for b in books}) == 73
+    assert len(books) == len({b["work"]["uid"] for b in books}) == before + 66
     source = dict(title="Filler 59", id="10.5555/filler.59", authors=["Team"], year=2020)
     assert plan([source], "--sources-only")["rows"][0]["binding"]["action"] == "describe"
     row, = run("trace", w["uid"])
@@ -315,6 +480,10 @@ with tempfile.TemporaryDirectory() as folder:
         provenance(doc, result)
         descriptions()
         versions()
+        damaged()
+        numbers()
+        conflicts()
+        print(f"PASS {mode}: malformed works, arXiv numbers, and conflicts refused before the first row")
         paging()
         print(f"PASS {mode}: stale provenance without rebinding, ambiguous works and paging")
         if mode == "queue":
