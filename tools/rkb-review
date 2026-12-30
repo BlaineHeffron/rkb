@@ -37,15 +37,19 @@ def emit(value):
     print(encode(value).encode("utf-8", "backslashreplace").decode(), flush=True)
 
 
+class Digits(str):
+    """A stored number that Python cannot write again, as it was written."""
+
+
 def loads(text):
-    """Read what RKB gives. A stored number that Python cannot write again stays text, so one record cannot stop a scan."""
+    """Read what RKB gives. One number that is too large does not stop a scan."""
     def number(kind):
         def read(digits):
             try:
                 value = kind(digits)
             except ValueError:  # too many digits
-                return digits
-            return digits if value in (float("inf"), -float("inf")) else value
+                return Digits(digits)
+            return Digits(digits) if value in (float("inf"), -float("inf")) else value
         return read
     return json.loads(text, parse_int=number(int), parse_float=number(float))
 
@@ -290,9 +294,10 @@ def resolve(entry, books):
 def citation_key(csl):
     """The key as RKB compares it. SQLite makes text of a number or a boolean, which an old import may have left."""
     value = csl.get("citation-key")
-    if isinstance(value, (int, float)):
-        value, = sqlite3.connect(":memory:").execute("SELECT CAST(?->>'$' AS TEXT)", (encode(value),)).fetchone()
-    return str(value).lower() if isinstance(value, (str, int, float)) else ""
+    if isinstance(value, (int, float, Digits)):
+        number = str(value) if isinstance(value, Digits) else encode(value)
+        value, = sqlite3.connect(":memory:").execute("SELECT CAST(?->>'$' AS TEXT)", (number,)).fetchone()
+    return value.lower() if isinstance(value, str) else ""
 
 
 def storable(entry, work, books):

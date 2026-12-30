@@ -404,13 +404,23 @@ def conflicts():
         imported(name, dict(csl={"type": "book", "title": name, "citation-key": "Shared"}))
     unplanned("citation key", [first, dict(second, **{"citation-key": "shared"})], "--sources-only")
     # RKB compares a key that is not text as SQLite writes it. The newest of these is found first.
-    scalars = ((0, "0"), (False, "0"), (True, "1"), (2020, "2020"), (1.5, "1.5"), (1e20, "1.0e+20"))
-    for n, (value, key) in enumerate(scalars):
-        ref = imported(f"Scalar {9 - n}", dict(csl={"type": "book", "title": f"Scalar {9 - n}", "citation-key": value}))
-        unplanned(f"work {ref['uid']} has this citation key", [first, dict(second, **{"citation-key": key})], "--sources-only")
-        ok, text = attempt("cite", request_id=f"scalar-{n}", entry={"title": "Scalar", "citation-key": key})
-        assert not ok and "DUPLICATE citation key" in text, (value, text)
-    before += 2 + len(scalars)
+    def scalar(n, value):
+        title = f"Scalar {9 - n}"
+        return imported(title, '{"csl":{"type":"book","title":"%s","citation-key":%s}}' % (title, value))["uid"]
+
+    def taken(uid, key):
+        unplanned(f"work {uid} has this citation key", [first, dict(second, **{"citation-key": key})], "--sources-only")
+        ok, text = attempt("cite", request_id="taken-" + uid, entry={"title": "Scalar", "citation-key": key})
+        assert not ok and "DUPLICATE citation key" in text, (key, text)
+
+    words = scalar(0, '"1e999"')
+    assert plan([dict(second, **{"citation-key": "Inf"})], "--sources-only")["rows"][0]["binding"] == {"action": "create"}
+    scalars = (("0", "0"), ("false", "0"), ("true", "1"), ("2020", "2020"), ("1.5", "1.5"), ("1e20", "1.0e+20"),
+               ("1e999", "Inf"), ("9" * 5000, "Inf"), ("-1e999", "-Inf"))
+    for n, (value, key) in enumerate(scalars, 1):
+        taken(scalar(n, value), key)
+    taken(words, "1e999")  # the text, not the number
+    before += 3 + len(scalars)
     rows = [dict(key="a", source=first), dict(key="b", source=second), record("n", "note", "context", "a", x="\0")]
     doc = plan(rows, batch="audit-06")
     bent = json.loads(json.dumps(doc))
