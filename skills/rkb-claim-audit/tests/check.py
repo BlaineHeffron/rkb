@@ -1,0 +1,306 @@
+"""Run with python3 -I -B skills/rkb-claim-audit/tests/check.py /absolute/path/to/rkb /absolute/path/to/rkb-queue [CADRE_DOC].
+
+Runs the walkthrough and the checked acceptance cases with the real programs on synthetic stores in a temporary directory.
+With CADRE_DOC, Cadre's docs/mcp-servers.md, it also compares the names of Cadre that the skill uses.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+SKILL = Path(__file__).resolve().parents[1]
+REPO = SKILL.parents[1]
+DOCS = {p.name: p.read_text() for p in (SKILL / "SKILL.md", *sorted((SKILL / "references").glob("*.md")))}
+CODES = {"rkb_project_unmapped", "rkb_write_needs_queue", "rkb_scope_unverified", "mcp_server_unconfigured",
+         "rkb_not_configured", "rkb_store_missing", "rkb_project_map_invalid"}
+CADRE = CODES | {"ensure_rkb_project", "already_mapped", "papers-rkb", "papers-rkb-write", "rkb-write", "paper-search",
+                 "CADRE_RKB_HOME", "workDir", "checkouts"}
+CLAIM = "Coating Q7 halves the drift of sensor S1 at 20 C."
+
+
+class Server:
+    """An MCP client of one rkb-mcp."""
+    def __init__(self, *args, home=None):
+        env = {"PATH": os.environ["PATH"], **({"RKB_HOME": str(home)} if home else {})}
+        self.p = subprocess.Popen([str(BIN / "rkb-mcp"), *args], env=env, text=True, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def ask(self, method, params):
+        self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}) + "\n")
+        self.p.stdin.flush()
+        return json.loads(self.p.stdout.readline())
+
+    def tools(self):
+        return {t["name"]: t["inputSchema"]["properties"] for t in self.ask("tools/list", {})["result"]["tools"]}
+
+    def raw(self, tool, **arguments):
+        result = self.ask("tools/call", {"name": tool, "arguments": arguments})["result"]
+        return result.get("isError", False), [c["text"] for c in result["content"]]
+
+    def __call__(self, tool, **arguments):
+        failed, texts = self.raw(tool, **arguments)
+        assert not failed, texts
+        return json.loads(texts[0])
+
+    def refused(self, tool, **arguments):
+        failed, texts = self.raw(tool, **arguments)
+        assert failed, texts
+        return texts[0]
+
+    def close(self):
+        self.p.stdin.close()
+        self.p.wait(10)
+        self.p.stdout.close()
+
+
+def cli(store, *args, data=None):
+    return subprocess.run([str(BIN / "rkb"), "--store", str(store), *args], input=data, capture_output=True, text=True,
+                          timeout=10)
+
+
+def pages(server, tool, limit=50, **arguments):
+    """Every row, as the skill says to page."""
+    found = []
+    while True:
+        part = server(tool, limit=limit, offset=len(found), **arguments)
+        found += part
+        if len(part) < limit:
+            return found
+
+
+def record(kind, title, text, pins=(), **more):
+    return dict(kind=kind, title=title, text=text, pins=[dict(rel=r, uid=u, revision=n) for r, u, n in pins], **more)
+
+
+def documents():
+    text = "\n".join(DOCS.values())
+    server = Server("--project", "demo", "--allow-write", home=STORE)
+    known = set(server.tools())
+    server.close()
+    used = set(re.findall(r"\b(?:ensure_|mcp_)?rkb_\w+|\bmcp_\w+", text)) - {"rkb_"}
+    assert not used - known - CADRE, used - known - CADRE
+    assert set(re.findall(r"\bsearch_\w+", text)) == {"search_papers", "search_local"}
+    assert not re.search(r"\b(?:zotero|nodus)_\w+|/home/", text)
+    for name, content in DOCS.items():
+        folder = SKILL if name == "SKILL.md" else SKILL / "references"
+        for target, anchor in re.findall(r"\]\(([^)#\s]*)#?([^)\s]*)\)", content):
+            path = (folder / target).resolve() if target else folder / name
+            heads = {re.sub(r"[^\w -]", "", h).lower().replace(" ", "-")
+                     for h in re.findall(r"^#+ (.+)$", path.read_text(), re.M)}
+            assert not anchor or anchor in heads, (name, target, anchor)
+    if len(sys.argv) > 3:
+        source = Path(sys.argv[3]).read_text()
+        absent = {name for name in CADRE if name not in source}
+        assert not absent, absent
+        return "documents, with Cadre's names"
+    return "documents, without Cadre's names"
+
+
+def walkthrough():
+    """Run the documented calls as they stand. The answers are compared with what the text says about them."""
+    server, uids, answers = Server("--project", "demo", "--allow-write", home=STORE), {}, []
+    for block in re.findall(r"```json\n(.*?)```", DOCS["walkthrough.md"], re.S):
+        for line in block.splitlines():
+            step = json.loads(re.sub(r"<([\w-]+)>", lambda m: uids[m[1]], line))
+            failed, texts = server.raw(step["tool"], **step["arguments"])
+            assert not failed, (line, texts)
+            answers.append(texts)
+            if "request_id" in step["arguments"]:
+                uids[step["arguments"]["request_id"]] = json.loads(texts[0])[0]["uid"]
+    (projects, found, up, middle, a, b, earlier) = (json.loads(x[0]) for x in answers[3:10])
+    assert [p["project"] for p in projects] == ["demo"] and len(found) == 3
+    assert [(x["direction"], x["relation"], x["uid"]) for x in up] == [("out", "basis", uids["seed-2"])]
+    assert {(x["direction"], x["relation"], x["uid"]) for x in middle} == {
+        ("in", "basis", uids["seed-3"]), ("out", "quotes", uids["seed-1"])}
+    assert [x["uid"] for x in a] == [uids["seed-1"]] and b == earlier == []
+    exports = [(x[0], json.loads(x[1])) for x in answers[-2:]]
+    assert exports[0][1]["state"] == exports[1][1]["state"] and "doi = {10.5555/synthetic.b}" in exports[1][0]
+    assert exports[1][1]["missing"] == {uids["ca-demo-1"]: ["URL", "citation-key"]}
+
+    # What a later reader finds from the claim alone, and from the claim's words.
+    checks = [x for x in pages(server, "rkb_links", uid=uids["seed-3"]) if x["relation"] == "checks"]
+    assert [(x["uid"], x["stale"]) for x in checks] == [(uids["ca-demo-3"], 0)]
+    audit = server("rkb_show", uid=uids["ca-demo-3"])[0]
+    assert audit["text"].splitlines()[:2] == ["RKB claim audit v1", "Claim: " + CLAIM]
+    pins = {(x["uid"], x["revision"]) for x in pages(server, "rkb_links", uid=audit["uid"]) if x["relation"] == "context"}
+    assert {(e["uid"], e["revision"]) for e in audit["body"]["evidence"]} == pins
+    hits = server("rkb_search", project="demo", phrase="Claim: " + CLAIM)
+    assert [x["uid"] for x in hits] == [audit["uid"]]
+    server.close()
+    return uids
+
+
+def scope(uids):
+    other = json.dumps(dict(project="other", **record("note", "Elsewhere", "drift")))
+    foreign = json.loads(cli(STORE, "write", "other-1", data=other).stdout)[0]["uid"]
+    server = Server("--project", "demo", home=STORE)  # cases 1 and 3
+    assert set(server.tools()) == {"rkb_projects", "rkb_search", "rkb_list", "rkb_show", "rkb_links", "rkb_bib",
+                                   "rkb_export", "rkb_pdf"}
+    assert server("rkb_show", uid=foreign) == server("rkb_links", uid=foreign) == []
+    for tool, arguments in (("rkb_search", {"project": "other", "phrase": "drift"}),
+                            ("rkb_write", {"request_id": "x", "record": record("note", "x", "x")})):
+        assert "error" in server.ask("tools/call", {"name": tool, "arguments": arguments})
+    server.close()
+    server = Server(home=STORE)  # case 2
+    assert {p["project"] for p in server("rkb_projects")} == {"demo", "other"}
+    assert not {"rkb_bib", "rkb_export", "rkb_write"} & set(server.tools())
+    server.close()
+
+
+def storing(uids):
+    server = Server("--project", "demo", "--allow-write", home=STORE)
+    write = lambda i, r: dict(request_id=i, record=r)
+    count = lambda: len(pages(server, "rkb_list", project="demo"))
+
+    # Case 6, and a retry that lists the fields in another order.
+    note = record("note", "Claim audit: only contrary", "RKB claim audit v1\nClaim: Q7 stops all drift.",
+                  [("context", uids["ca-demo-2"], 1)])
+    first = server("rkb_write", **write("n-1", note))
+    before = count()
+    assert server("rkb_write", **write("n-1", dict(reversed(note.items())))) == first
+    assert server.refused("rkb_write", **write("n-1", dict(note, text="other"))) == "request id reused with different data"
+    assert server("rkb_show", uid=first[0]["uid"])[0]["text"] == note["text"]
+    # Case 12. The note above is what remains possible.
+    assert server.refused("rkb_write", **write("n-2", dict(note, kind="claim"))) == (
+        "missing basis, check outcome or passage locator")
+    # Case 10
+    twin = {"title": "Another title", "DOI": "doi:10.5555/Synthetic.A"}
+    assert server.refused("rkb_cite", request_id="n-3", entry=twin).startswith("DUPLICATE DOI: " + uids["seed-1"])
+    # Case 11
+    longer = record("note", "Claim audit: longer", f"RKB claim audit v1\nClaim: {CLAIM[:-1]}, but not at 40 C.")
+    longer = server("rkb_write", **write("n-4", longer))[0]["uid"]
+    found = [x["uid"] for x in pages(server, "rkb_search", project="demo", phrase="Claim: " + CLAIM)]
+    assert set(found) == {longer, uids["ca-demo-3"]}
+    assert [u for u in found if server("rkb_show", uid=u)[0]["text"].splitlines()[1] == "Claim: " + CLAIM] == [uids["ca-demo-3"]]
+    assert count() == before + 1
+
+    # Search is literal, ignores body and sorts by title.
+    server("rkb_write", **write("n-5", record("note", "A plain title", "zebra " * 9 + "word", body={"hidden": "quagga"})))
+    server("rkb_write", **write("n-6", record("note", "Zebra zebra", "zebra")))
+    assert server("rkb_search", project="demo", phrase="quagga") == server("rkb_search", project="demo", phrase="zeb") == []
+    assert [x["title"] for x in server("rkb_search", project="demo", phrase="zebra")] == ["A plain title", "Zebra zebra"]
+
+    # Case 7
+    for i in range(53):
+        server("rkb_write", **write(f"p-{i}", record("note", f"Comment {i}", "paged remark", [("context", uids["seed-1"], 1)])))
+    links = pages(server, "rkb_links", uid=uids["seed-1"])
+    assert len(links) == len({x["uid"] for x in links}) == 54
+    assert len({x["uid"] for x in pages(server, "rkb_search", project="demo", phrase="paged remark")}) == 53
+
+    # Case 8: a correction of the passage. The claim, the check and the audit's evidence all rest on the old revision.
+    old = server("rkb_show", uid=uids["seed-2"])[0]
+    new = record("passage", old["title"], "Correction: drift fell from 4.0 to 3.8 units per day.",
+                 [("quotes", uids["seed-1"], 1)], body=old["body"], uid=old["uid"], expected=1)
+    server("rkb_write", **write("r-1", new))
+    link, = [x for x in server("rkb_links", uid=uids["seed-3"]) if x["relation"] == "basis"]
+    assert (link["stale"], link["revision"], link["own_revision"]) == (1, 1, 1)
+    assert server("rkb_show", uid=old["uid"])[0]["revision"] == 2
+    assert json.loads(cli(STORE, "--project", "demo", "show", old["uid"], "1").stdout)[0]["text"] == old["text"]
+    twice = [x for x in pages(server, "rkb_links", uid=uids["seed-1"]) if x["uid"] == old["uid"]]
+    assert [(x["revision"], x["stale"]) for x in twice] == [(1, 1), (2, 0)]
+    # Case 9
+    before = count()
+    assert server.refused("rkb_write", **write("r-2", new)).startswith("CONFLICT")
+    late = record("note", "Late", "late", [("context", old["uid"], 1)])
+    assert server.refused("rkb_write", **write("r-3", late)) == "invalid or stale pin"
+    assert count() == before
+    # The audit is revised, not added again.
+    audit = server("rkb_show", uid=uids["ca-demo-3"])[0]
+    again = record("check", audit["title"], audit["text"] + "\nThe passage from A was corrected.",
+                   [("checks", uids["seed-3"], 1), ("context", old["uid"], 2), ("context", uids["ca-demo-2"], 1)],
+                   body=dict(audit["body"], verdict="refuted", outcome="fail"), uid=audit["uid"], expected=1)
+    assert server("rkb_write", **write("r-4", again)) == [{"uid": audit["uid"], "revision": 2}]
+    assert count() == before
+    server.close()
+
+
+def command():
+    """The guide's shell lines, for a library without Git, a mapping or a server."""
+    record_file = WORK / "record.json"
+    record_file.write_text(json.dumps(record("note", "By command", "stored by command")))
+    env = {"PATH": f"{BIN}:{os.environ['PATH']}", "STORE": str(STORE)}
+    read, write = re.findall(r"```sh\n(.*?)```", DOCS["guide.md"], re.S)
+    run = lambda line: subprocess.run(["sh", "-c", line], cwd=WORK, env=env, capture_output=True, text=True, timeout=10)
+    assert len(json.loads(run(read).stdout)) > 1
+    assert run(write).stdout == run(write).stdout != ""
+    record_file.write_text(record_file.read_text() + " ")  # surrounding white space does not count
+    assert run(write).returncode == 0
+    record_file.write_text(record_file.read_text().replace(": ", ":  ", 1))
+    assert run(write).stderr == "rkb: request id reused with different data\n"
+    wrong = run(read.replace("--project demo", "--project none"))
+    assert wrong.returncode == 1 and wrong.stderr.startswith("rkb:")
+    return lambda: run(read)
+
+
+def queued(read):
+    run = WORK / "run"
+    queue = subprocess.Popen([str(BIN / "rkb-queue"), "--store", str(STORE), "--socket-dir", str(run), "--peer-uid",
+                              str(os.getuid()), "--write", "demo"], text=True, stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def until(text, command=None):
+        if command:
+            queue.stdin.write(command + "\n")
+            queue.stdin.flush()
+        for line in queue.stdout:
+            if text in line:
+                return
+        raise AssertionError(text)
+
+    try:
+        until("every project is held")
+        args = ("--socket", str(run / "queue.sock"), "--project", "demo", "--allow-write")
+        held = Server(*args)
+        assert held.p.wait(10) == 1  # no server at all while the project is held
+        held.p.stdin.close()
+        held.p.stdout.close()
+        busy = read()  # case 13
+        assert (busy.returncode, busy.stdout, busy.stderr) == (1, "", "")
+        until("open demo", "open demo")
+        server = Server(*args)
+        assert "rkb_write" in server.tools()  # it has started
+        note = dict(request_id="q-1", record=record("note", "Queued", "queued remark"))
+        until("drained demo", "hold demo")
+        # Case 4
+        assert server.refused("rkb_search", project="demo", phrase="queued remark") == "Local query failed."
+        assert "outcome is unknown" in server.refused("rkb_write", **note)
+        until("open demo", "open demo")
+        # Case 5
+        assert server("rkb_search", project="demo", phrase="queued remark") == []
+        first = server("rkb_write", **note)
+        assert server("rkb_write", **note) == first
+        assert [x["uid"] for x in server("rkb_search", project="demo", phrase="queued remark")] == [first[0]["uid"]]
+        server.close()
+        until("stopped", "stop")
+        assert queue.wait(10) == 0
+    finally:
+        queue.kill()
+        queue.wait()
+        queue.stdin.close()
+        queue.stdout.close()
+    assert read().returncode == 0
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    WORK = Path(tmp)
+    BIN, STORE = WORK / "bin", WORK / "store"
+    BIN.mkdir()
+    for source in (sys.argv[1], sys.argv[2], REPO / "tools" / "rkb-mcp"):
+        shutil.copy(source, BIN)
+    (BIN / "rkb-mcp").chmod(0o700)
+    assert cli(STORE, "init").returncode == 0
+    # A project exists once it has a record, so the walkthrough's first call has one to go into.
+    seed = json.dumps(dict(project="demo", **record("question", "Coating", "Is the coating useful?")))
+    assert cli(STORE, "write", "start", data=seed).returncode == 0
+    print("ok:", documents())
+    ids = walkthrough()
+    print("ok: walkthrough")
+    scope(ids)
+    storing(ids)
+    queued(command())
+    assert json.loads(cli(STORE, "doctor").stdout)[0]["integrity"] == "ok"
+    print("ok: checked acceptance cases 1 to 13")
