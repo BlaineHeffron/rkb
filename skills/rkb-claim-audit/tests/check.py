@@ -76,9 +76,10 @@ def record(kind, title, text, pins=(), **more):
     return dict(kind=kind, title=title, text=text, pins=[dict(rel=r, uid=u, revision=n) for r, u, n in pins], **more)
 
 
-def trace(server, start, most=100, skip=lambda uid, link: False):
-    """What the skill's traversal reads, by UID, and whether it stopped early. skip leaves out links."""
-    seen, layer = {start}, [start]
+def trace(server, start, skip=lambda uid, link: False):
+    """What the skill's traversal reads, by UID, and whether it left anything out. At a limit it takes no further records,
+    but reads those it has. skip leaves out links."""
+    seen, layer, cut = {start}, [start], False
     for step in range(4):
         following = []
         for uid in layer:
@@ -90,12 +91,13 @@ def trace(server, start, most=100, skip=lambda uid, link: False):
             for link in pages(server, "rkb_links", uid=uid):
                 if link["uid"] in seen or (link["direction"], link["relation"]) not in follow or skip(uid, link):
                     continue
-                if step == 3 or len(seen) == most:
-                    return seen, True
+                if step == 3 or len(seen) == 100:
+                    cut = True
+                    continue
                 seen.add(link["uid"])
                 following.append(link["uid"])
         layer = following
-    return seen, False
+    return seen, cut
 
 
 def audits(server, claim, target=None, project="demo"):
@@ -339,12 +341,19 @@ def graph():
     chain = [claim]
     for i in range(4):
         chain.append(add("claim", f"Step {i}", f"Step {i}.", [("basis", chain[-1], 1)]))
-    seen, cut = trace(server, chain[-1])
-    assert cut and chain[1] in seen and chain[0] not in seen
+    reads = []
+
+    def spy(tool, **arguments):
+        if tool == "rkb_show":
+            reads.append(arguments["uid"])
+        return server(tool, **arguments)
+
+    assert trace(spy, chain[-1]) == (set(chain[1:]), True) and reads == chain[:0:-1]
+    reads.clear()
     for i in range(100):
         add("note", f"Remark {i}", "remark", [("context", work, 1)])
-    seen, cut = trace(server, work)
-    assert cut and len(seen) == 100
+    seen, cut = trace(spy, work)
+    assert cut and len(reads) == len(set(reads)) == 100 and set(reads) == seen
 
     # Case 36: a note that dropped its link, and one whose target has changed.
     dropped = add("note", "Dropped", "once linked", [("context", rival, 1)])
