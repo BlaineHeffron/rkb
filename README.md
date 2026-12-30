@@ -289,6 +289,7 @@ A claim directly on a work needs its own `locator`.
 
 - **Sources** need a title, authors in order, a whole-number year and one DOI, one arXiv number, or one of each. These may be in `id`,
   `doi`, `arxiv`, `arxiv_id` or `url`. All versions of an arXiv paper are one work, and the version given is kept.
+  A source that names another version than a stored one, or none, is refused.
   Optional are `venue`, `type` (a CSL type) and `citation-key`.
 - **Matches** are by DOI or arXiv number. The plan is refused if several works match, only the title does, or the title,
   year, authors, URL or an identifier differs from what is stored, also if a stored one would no longer show. An existing

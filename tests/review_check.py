@@ -181,7 +181,7 @@ def importing(source):
     again = plan(rows)
     assert [r["binding"]["action"] for r in again["rows"][:2]] == ["reuse", "reuse"]
     assert [r["target"] for r in apply(again)] == [r["target"] for r in result] and size() == before + 6
-    unplanned("differs", [dict(preprint, id="arXiv:2101.12345v3")], "--sources-only")
+    unplanned("arXiv version differs", [dict(preprint, id="arXiv:2101.12345v3")], "--sources-only")
     changed = json.loads(json.dumps(doc))
     changed["rows"][-1]["record"]["text"] += " changed"
     assert refused("reused with different data", changed) == result[:-1]
@@ -246,6 +246,34 @@ def descriptions():
     assert plan([legacy], "--sources-only")["rows"][0]["binding"]["work"] == dict(ref, revision=2)
 
 
+def versions():
+    """All versions are one work, but a stored version is never replaced or lost, wherever it was given."""
+    link = "https://doi.org/10.48550/arXiv.2102."
+    for n, stored in enumerate((dict(id="arXiv:2102.00000v2"), dict(id=link + "00001v2"),
+                                dict(id="arXiv:2102.00002", url="https://arxiv.org/abs/2102.00002v2"))):
+        body = dict(stored, title=f"Versioned {n}", authors=["Team"], year=2021)
+        ref = add(f"versioned-{n}", kind="work", title=body["title"], text="x", body=body)
+        row = next(b for b in run("inventory") if b["work"] == ref)
+        assert row["arxiv_versions"] == ["v2"] and ["arxiv", f"2102.0000{n}"] in row["identifiers"]
+        for other in ("v3", ""):
+            changed = {k: v.replace("v2", other) if k in stored else v for k, v in body.items()}
+            unplanned("conflicting" if n == 1 else "arXiv version", [changed], "--sources-only", "--existing-only")
+        doc = plan([body], "--sources-only", "--existing-only", batch=f"versioned-{n}")
+        assert doc["rows"][0]["binding"] == dict(action="describe", work=ref)
+        # A plan changed by hand is held to the same rule.
+        bent = json.loads(json.dumps(doc).replace("v2", "v3"))
+        assert refused("conflicting" if n == 1 else "arXiv version", bent) == []
+        apply(doc)
+        entry, = tool("bib", project="demo", find=ref["uid"])
+        assert entry["csl"]["arXiv"] == f"2102.0000{n}v2"
+    # One without a version may gain one. An arXiv DOI must agree with the rest of its row.
+    plain = dict(title="Unversioned", id="arXiv:2102.00009", authors=["Team"], year=2021)
+    add("unversioned", kind="work", title=plain["title"], text="x", body=plain)
+    assert plan([dict(plain, id=plain["id"] + "v1")], "--sources-only")["rows"][0]["binding"]["action"] == "describe"
+    unplanned("conflicting arXiv versions", [dict(plain, id=plain["id"] + "v1", doi=link + "00009v2")],
+              "--sources-only")
+
+
 def paging():
     """More works and links than one page has, on every page."""
     for n in range(60):
@@ -255,7 +283,7 @@ def paging():
     for n in range(6):
         tool("cite", request_id=f"large-{n}", entry=dict(title=f"Large {n}", abstract="x" * 400_000))
     books = run("inventory")
-    assert len(books) == len({b["work"]["uid"] for b in books}) == 69
+    assert len(books) == len({b["work"]["uid"] for b in books}) == 73
     source = dict(title="Filler 59", id="10.5555/filler.59", authors=["Team"], year=2020)
     assert plan([source], "--sources-only")["rows"][0]["binding"]["action"] == "describe"
     row, = run("trace", w["uid"])
@@ -286,6 +314,7 @@ with tempfile.TemporaryDirectory() as folder:
         print(f"PASS {mode}: planning without writes, partial failure, retry, changed requests and both exports")
         provenance(doc, result)
         descriptions()
+        versions()
         paging()
         print(f"PASS {mode}: stale provenance without rebinding, ambiguous works and paging")
         if mode == "queue":

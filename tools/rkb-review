@@ -68,34 +68,37 @@ def title_key(text):
     return "".join(c for c in unicodedata.normalize("NFC", text).casefold() if c.isalnum())
 
 
-# Record the version supplied for provenance, but compare arXiv versions as one paper.
-ARXIV = re.compile(r"(?:arxiv:\s*|https?://(?:www\.)?arxiv\.org/(?:abs|pdf)/)?"
+# All versions of an arXiv paper are one work, but which one was read is part of its provenance.
+ARXIV = re.compile(r"(?:arxiv:\s*|https?://(?:www\.)?arxiv\.org/(?:abs|pdf)/"
+                   r"|(?:doi:\s*|https?://(?:dx\.)?doi\.org/)?10\.48550/arxiv\.)?"
                    r"((?:[a-z][a-z0-9.-]*/[0-9]{7}|[0-9]{4}\.[0-9]{4,5}))(v[1-9][0-9]*)?(?:\.pdf)?", re.I | re.A)
+
+
+def named(items):
+    """The texts that may identify a work, each with its arXiv match."""
+    for item in items:
+        for key in ("id", "DOI", "doi", "arXiv", "arxiv", "arxiv_id", "URL", "url"):
+            if isinstance(item.get(key), str):
+                value = item[key].strip()
+                yield value, ARXIV.fullmatch(value)
 
 
 def identifiers(*items):
     ids = set()
-    for item in items:
-        for key in ("id", "DOI", "doi", "arXiv", "arxiv", "arxiv_id", "URL", "url"):
-            value = item.get(key)
-            if not isinstance(value, str):
-                continue
-            value = value.strip()
-            match = ARXIV.fullmatch(value)
-            if match:
-                ids.add(("arxiv", match[1].lower()))
-                continue
-            try:
-                doi = mcp.normal({"title": "-", "DOI": value}).get("DOI")
-            except mcp.Problem:
-                continue
-            if doi:
-                ids.add(("doi", unicodedata.normalize("NFC", doi)))
-                if doi.startswith("10.48550/arxiv."):
-                    match = ARXIV.fullmatch(doi.removeprefix("10.48550/arxiv."))
-                    if match:
-                        ids.add(("arxiv", match[1].lower()))
+    for value, match in named(items):
+        if match:
+            ids.add(("arxiv", match[1].lower()))
+        try:
+            doi = mcp.normal({"title": "-", "DOI": value}).get("DOI")
+        except mcp.Problem:
+            continue
+        if doi:
+            ids.add(("doi", unicodedata.normalize("NFC", doi)))
     return ids
+
+
+def versions(*items):
+    return {match[2].lower() for _, match in named(items) if match and match[2]}
 
 
 SOURCE_FIELDS = {"title", "year", "authors", "id", "doi", "arxiv", "arxiv_id", "url", "venue", "type",
@@ -124,11 +127,9 @@ def citation(source):
     for field, dest in (("url", "URL"), ("venue", "container-title"), ("citation-key", "citation-key")):
         if source.get(field):
             entry[dest] = source[field]
-    found = [ARXIV.fullmatch(source[k].strip()) for k in ("arxiv", "arXiv", "arxiv_id", "id", "url")
-             if isinstance(source.get(k), str)]
-    versions = {m[2].lower() for m in found if m and m[2]}
-    require(len(versions) < 2, "conflicting arXiv versions")
-    entry.update({"arXiv": entry["arXiv"] + v for v in versions})
+    given = versions(source)
+    require(len(given) < 2, "conflicting arXiv versions")
+    entry.update({"arXiv": entry["arXiv"] + v for v in given})
     csl = mcp.normal(entry)
     preview = dict(kind="work", title=csl["title"], text=mcp.reference(csl), body={"csl": csl})
     require(len(encode(preview).encode()) <= mcp.LIMIT, "entry too large")
@@ -155,7 +156,7 @@ def catalogue(project):
         if not identifiers(csl):
             missing.append("DOI/arXiv")
         books.append(dict(work=target(row), entry=entry, outdated=outdated, csl=csl, missing=missing,
-                          identifiers=sorted(ids), title=work["title"],
+                          identifiers=sorted(ids), arxiv_versions=sorted(versions(csl, body)), title=work["title"],
                           legacy={k: body[k] for k in ("year", "authors") if k in body}))
     require(state() == before, "bibliography changed during the scan, run it again")
     return books
@@ -175,6 +176,7 @@ def resolve(entry, books):
     book, = matches
     combined = ids.union(book["identifiers"])
     require(len(combined) == len(dict(combined)), "conflicting stored identifiers")
+    require(versions(entry).issuperset(book["arxiv_versions"]), "stored arXiv version differs or would be lost")
     require(key == title_key(book["csl"]["title"]), "identifier matches a different title")
     require(not book["outdated"], "entry describes an older revision of the work, review it with rkb_cite")
     if book["entry"] or set(book["csl"]) - {"title", "DOI", "URL"}:
